@@ -1,11 +1,17 @@
 """Aggregate every tool's ``describe --json`` manifest into one searchable index.
 
-An agent facing a research question does not know which of seven CLIs answers
-it. The index turns "who can give me citation counts?" into a lookup instead of
-seven ``--help`` invocations, and it caches the answer so the lookup is free.
+An agent facing a research question does not know which of the registered
+CLIs answers it. The index turns "who can give me citation counts?" into a
+lookup instead of one ``--help`` per tool, and it caches the answer so the
+lookup is free.
 
-The cache is keyed on the tools' *versions*, so upgrading a tool invalidates
-only that tool's slice rather than the whole index.
+The cache records which workspace and which ``--prefer`` it was built for; a
+cache built for anything else is rebuilt rather than silently reused. Within a
+matching cache, only the tools that need it are probed again: tools added to
+the registry since the last build, and tools that were unavailable then but can
+run now. A tool whose *manifest* changed (a new command, a renamed field) is
+not detected - asking would mean running every tool, which is exactly the cost
+the cache exists to avoid - so ``--refresh`` remains the way to pick that up.
 """
 
 from __future__ import annotations
@@ -16,10 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import registry
 from .registry import TOOLS, Tool
 from .runner import ToolUnavailable, invoke
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 
 def cache_path() -> Path:
@@ -103,30 +110,70 @@ def probe(tool: Tool, *, timeout: int = 60, prefer: str = "source") -> Entry:
 
 
 def build(
-    tools: Iterable[Tool] = TOOLS, *, timeout: int = 60, prefer: str = "source"
+    tools: Iterable[Tool] | None = None, *, timeout: int = 60, prefer: str = "source"
 ) -> dict[str, Any]:
     """Probe every tool and assemble the index document."""
+    tools = TOOLS if tools is None else tools
     entries = [probe(tool, timeout=timeout, prefer=prefer).to_dict() for tool in tools]
     return {
         "index_version": INDEX_VERSION,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "workspace": str(registry.WORKSPACE),
+        "prefer": prefer,
         "tools": entries,
     }
 
 
-def load(*, refresh: bool = False, timeout: int = 60, prefer: str = "source") -> dict[str, Any]:
-    """Return the index, rebuilding it when missing, stale or explicitly refreshed."""
+def load(
+    *,
+    refresh: bool = False,
+    timeout: int = 60,
+    prefer: str = "source",
+    tools: Iterable[Tool] | None = None,
+) -> dict[str, Any]:
+    """Return the index, rebuilding whatever is missing, stale or explicitly refreshed.
+
+    Reusing a cache built for another workspace or another ``--prefer`` used to
+    be silent: ``search --prefer installed`` answered from the source index,
+    and a tool newly added to the registry stayed invisible until the user
+    happened to pass ``--refresh``.
+    """
+    tools = tuple(TOOLS if tools is None else tools)
     path = cache_path()
+    cached: Any = None
     if not refresh and path.is_file():
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             cached = None
-        if isinstance(cached, dict) and cached.get("index_version") == INDEX_VERSION:
-            return cached
-    document = build(timeout=timeout, prefer=prefer)
+    if not _reusable(cached, prefer):
+        document = build(tools, timeout=timeout, prefer=prefer)
+        save(document)
+        return document
+
+    by_name = {raw.get("tool"): raw for raw in cached.get("tools") or [] if isinstance(raw, dict)}
+    merged: list[dict[str, Any]] = []
+    changed = set(by_name) != {t.name for t in tools}
+    for tool in tools:
+        raw = by_name.get(tool.name)
+        if raw is None or (not raw.get("available") and tool.candidates(prefer)):
+            raw = probe(tool, timeout=timeout, prefer=prefer).to_dict()
+            changed = True
+        merged.append(raw)
+    if not changed:
+        return cached
+    document = {**cached, "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tools": merged}
     save(document)
     return document
+
+
+def _reusable(cached: Any, prefer: str) -> bool:
+    return (
+        isinstance(cached, dict)
+        and cached.get("index_version") == INDEX_VERSION
+        and cached.get("workspace") == str(registry.WORKSPACE)
+        and cached.get("prefer") == prefer
+    )
 
 
 def save(document: dict[str, Any]) -> Path:

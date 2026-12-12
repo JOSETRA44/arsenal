@@ -7,9 +7,9 @@ import sys
 
 import pytest
 
-from arsenal import index
+from arsenal import index, registry
 from arsenal.cli import build_manifest, build_parser
-from arsenal.registry import BY_NAME, TOOLS
+from arsenal.registry import BY_NAME, TOOLS, WORKSPACE_FOUND, Tool
 from arsenal.runner import Invocation
 
 
@@ -19,19 +19,34 @@ def test_every_tool_name_is_unique_and_indexed():
     assert set(BY_NAME) == set(names)
 
 
+@pytest.mark.skipif(
+    not WORKSPACE_FOUND,
+    reason="no ARSENAL-SPEC.md workspace around this checkout (e.g. CI): nothing to compare against",
+)
 def test_registry_points_at_directories_that_exist():
-    # A typo in project_dir would silently downgrade a tool to "missing".
+    # A typo in project_dir would silently downgrade a tool to "missing". This
+    # can only be checked inside the real workspace, so it is skipped elsewhere
+    # rather than failing every fresh clone.
     missing = [t.name for t in TOOLS if not t.path.is_dir()]
     assert missing == [], "registry references non-existent directories: " + str(missing)
 
 
-def test_source_preference_reorders_candidates():
-    tool = BY_NAME["undata"]
+def test_source_preference_reorders_candidates(tmp_path, monkeypatch):
+    # Hermetic: a fake checkout plus a fake installed script, so both routes
+    # exist regardless of what is on this machine. The old version read the
+    # real workspace and failed whenever the tool was not also installed.
+    (tmp_path / "demo-mcp").mkdir()
+    installed = str(tmp_path / "bin" / "demo")
+    monkeypatch.setattr(registry, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(
+        registry.shutil, "which", lambda name: installed if name == "demo" else "/usr/bin/" + name
+    )
+    tool = Tool(name="demo", project_dir="demo-mcp", script="demo", summary="s")
     installed_first = tool.candidates("installed")
     source_first = tool.candidates("source")
-    if len(installed_first) > 1:
-        assert installed_first != source_first
-        assert source_first[0] != installed_first[0]
+    assert installed_first[0] == [installed]
+    assert source_first[0][:2] == ["uv", "run"]
+    assert sorted(map(tuple, installed_first)) == sorted(map(tuple, source_first))
 
 
 def test_invocation_json_returns_none_for_table_output():
@@ -171,9 +186,33 @@ def test_workspace_env_override_wins(monkeypatch, tmp_path):
         importlib.reload(registry)
 
 
-def test_workspace_is_found_by_the_spec_file():
-    from arsenal.registry import SPEC_FILE, WORKSPACE
+def test_workspace_is_found_by_the_spec_file(tmp_path):
+    # Hermetic: the package and the current directory are placed in a fake
+    # tree, instead of asserting on whatever happens to sit above the checkout.
+    workspace = tmp_path / "MCPs"
+    package = workspace / "arsenal" / "src" / "arsenal" / "registry.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("")
+    (workspace / registry.SPEC_FILE).write_text("# spec")
+    found, ok = registry._find_workspace(here=package, cwd=tmp_path, env={})
+    assert ok and found == workspace.resolve()
 
-    assert (WORKSPACE / SPEC_FILE).is_file(), (
-        "workspace resolved to " + str(WORKSPACE) + ", which has no " + SPEC_FILE
-    )
+
+def test_workspace_is_found_from_the_current_directory(tmp_path):
+    # Installed as a tool, the package lives far from the projects; running
+    # from inside the workspace must still find it.
+    workspace = tmp_path / "MCPs"
+    inner = workspace / "openalex-mcp" / "src"
+    inner.mkdir(parents=True)
+    (workspace / registry.SPEC_FILE).write_text("# spec")
+    elsewhere = tmp_path / "site-packages" / "a" / "b" / "arsenal" / "registry.py"
+    elsewhere.parent.mkdir(parents=True)
+    found, ok = registry._find_workspace(here=elsewhere, cwd=inner, env={})
+    assert ok and found == workspace.resolve()
+
+
+def test_workspace_reports_a_guess_when_no_spec_exists(tmp_path):
+    here = tmp_path / "a" / "b" / "c" / "d" / "registry.py"
+    here.parent.mkdir(parents=True)
+    _, ok = registry._find_workspace(here=here, cwd=tmp_path, env={})
+    assert not ok

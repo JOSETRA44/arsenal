@@ -85,11 +85,27 @@ def resolve(tool: Tool, prefer: str = "installed") -> list[str]:
     """First working argv prefix for ``tool``."""
     candidates = tool.candidates(prefer)
     if not candidates:
-        raise ToolUnavailable(
-            f"'{tool.name}' is not installed and {tool.path} is not a usable checkout. "
-            f"Install it with:  uv tool install {tool.path}"
-        )
+        raise ToolUnavailable(_unavailable_message(tool))
     return candidates[0]
+
+
+def _unavailable_message(tool: Tool) -> str:
+    """Why ``tool`` cannot run, phrased so the fix is obvious.
+
+    The three causes need different fixes - a missing runtime, a missing
+    checkout, or simply not installed - and the install command differs per
+    ecosystem, so ``uv tool install`` is not the answer for a Go or Node tool.
+    """
+    if tool.command:
+        return f"'{tool.name}': cannot start {tool.command[0]!r}. " + tool.install_hint()
+    missing = tool.missing_runtime()
+    if missing:
+        reason = f"'{tool.name}' has a checkout at {tool.path} but `{missing}` is not on PATH."
+    elif not tool.path.is_dir():
+        reason = f"'{tool.name}' is not installed and there is no checkout at {tool.path}."
+    else:
+        reason = f"'{tool.name}' is not installed and {tool.path} is not a usable checkout."
+    return reason + " Fix: " + tool.install_hint()
 
 
 def invoke(
@@ -116,8 +132,17 @@ def invoke(
         if not _launcher_failed(last):
             return last
     assert last is not None
+    if _could_not_start(last):
+        # Not even the last candidate could be started, so there is no tool
+        # output to report - only the reason the tool is unavailable.
+        raise ToolUnavailable(_unavailable_message(tool) + " (" + last.stderr.strip() + ")")
     return last
 
+
+# Exit status used when the program could not be started at all, as a shell
+# would report it. Never a real tool's answer, so it always means "try the next
+# candidate".
+EXIT_LAUNCH_FAILED = 127
 
 # Signatures of a launcher failing before the tool ever ran.
 _LAUNCHER_ERRORS = (
@@ -128,7 +153,13 @@ _LAUNCHER_ERRORS = (
 )
 
 
+def _could_not_start(run: Invocation) -> bool:
+    return run.exit_code == EXIT_LAUNCH_FAILED and run.stderr.startswith("cannot start ")
+
+
 def _launcher_failed(run: Invocation) -> bool:
+    if _could_not_start(run):
+        return True
     return run.exit_code != 0 and any(sig in run.stderr for sig in _LAUNCHER_ERRORS)
 
 
@@ -154,6 +185,17 @@ def _run_once(
             errors="replace",
             timeout=timeout,
             env=run_env,
+        )
+    except OSError as exc:
+        # FileNotFoundError for a missing interpreter, PermissionError for a
+        # non-executable file. Either way the tool never ran; report that as
+        # data so the caller can try the next candidate instead of crashing.
+        return Invocation(
+            tool=tool.name,
+            argv=argv,
+            exit_code=EXIT_LAUNCH_FAILED,
+            stdout="",
+            stderr=f"cannot start {argv[0]!r}: {exc.strerror or exc}",
         )
     except subprocess.TimeoutExpired as exc:
         return Invocation(

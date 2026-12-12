@@ -4,6 +4,8 @@
     arsenal search <term>           which command anywhere answers this question
     arsenal index --refresh         rebuild the aggregated manifest cache
     arsenal doctor [--live]         grade every tool against ARSENAL-SPEC.md
+    arsenal doctor --cmd '<cmd>'    grade any CLI, registered or not
+    arsenal install / test / verify install, test and audit the whole set
     arsenal run <tool> [args...]    passthrough to a tool, streams its output
     arsenal describe --json         the arsenal's own manifest
 
@@ -14,12 +16,15 @@ codes. Auditing a spec you do not follow yourself is how specs rot.
 from __future__ import annotations
 
 import argparse
+import os
+import shlex
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import __version__, doctor, index, lifecycle, render
-from .registry import BY_NAME, TOOLS, WORKSPACE_FOUND, WORKSPACE_HINT
+from .registry import BY_NAME, TOOLS, WORKSPACE_FOUND, WORKSPACE_HINT, adhoc
 from .render import (
     EXIT_API,
     EXIT_NOT_FOUND,
@@ -36,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Query, audit and drive every research CLI in this workspace.",
     )
     parser.add_argument("--version", action="version", version="arsenal " + __version__)
-    _add_global_flags(parser)
+    _add_global_flags(parser, root=True)
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
@@ -66,6 +71,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="Grade every tool against ARSENAL-SPEC.md.")
     p.add_argument("tools", nargs="*", help="Tool names to audit (default: all).")
+    p.add_argument(
+        "--cmd",
+        metavar="COMMAND",
+        default=None,
+        help="Audit this command instead of a registered tool, e.g. "
+        "--cmd 'uv run --directory ../my-mcp my-cli'. Lets a CLI be graded before "
+        "it is added to the registry, or from its own project's CI.",
+    )
+    p.add_argument(
+        "--mcp-cmd",
+        metavar="COMMAND",
+        default=None,
+        help="With --cmd: the command that starts the matching MCP server, "
+        "for the --mcp check.",
+    )
+    p.add_argument(
+        "--name",
+        default=None,
+        help="With --cmd: the name to report (default: the command's last word).",
+    )
     p.add_argument(
         "--live",
         action="store_true",
@@ -126,17 +151,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_global_flags(parser: argparse.ArgumentParser) -> None:
+def _add_global_flags(parser: argparse.ArgumentParser, *, root: bool = False) -> None:
     """Attach the spec's global flags.
 
     They are attached to the root *and* each subparser so both ``arsenal -f json
     list`` and ``arsenal list -f json`` work - agents write both, and failing on
     the wrong one is a pointless papercut.
+
+    Only the root carries real defaults. argparse copies every attribute of the
+    subcommand's namespace over the root's, so a subparser default of ``None``
+    used to silently erase a root-level ``-f json``; ``SUPPRESS`` leaves the
+    attribute unset unless the flag is actually given after the subcommand.
     """
-    parser.add_argument("-f", "--format", dest="format", choices=FORMATS, default=None)
-    parser.add_argument("-o", "--output", dest="output", metavar="FILE", default=None)
-    parser.add_argument("-q", "--quiet", dest="quiet", action="store_true", default=False)
-    parser.add_argument("--no-color", dest="no_color", action="store_true", default=False)
+    def default(value: Any) -> Any:
+        return value if root else argparse.SUPPRESS
+
+    parser.add_argument("-f", "--format", dest="format", choices=FORMATS, default=default(None))
+    parser.add_argument("-o", "--output", dest="output", metavar="FILE", default=default(None))
+    parser.add_argument("-q", "--quiet", dest="quiet", action="store_true", default=default(False))
+    parser.add_argument(
+        "--no-color", dest="no_color", action="store_true", default=default(False)
+    )
 
 
 def _merge(root: argparse.Namespace, key: str, default: Any) -> Any:
@@ -148,13 +183,10 @@ def _merge(root: argparse.Namespace, key: str, default: Any) -> Any:
 def cmd_list(args: argparse.Namespace) -> int:
     rows = []
     for tool in TOOLS:
-        candidates = tool.candidates()
         rows.append(
             {
                 "tool": tool.name,
-                "status": "installed"
-                if candidates and len(candidates[0]) == 1
-                else ("source" if candidates else "missing"),
+                "status": _status(tool),
                 "auth": tool.auth,
                 "runtime": tool.runtime,
                 "tags": ", ".join(tool.tags),
@@ -164,6 +196,19 @@ def cmd_list(args: argparse.Namespace) -> int:
     payload = render.envelope("list", rows, {"workspace_tools": len(TOOLS)})
     render.emit(payload, args.format, args.output, title="Research arsenal", quiet=args.quiet)
     return EXIT_OK
+
+
+def _status(tool: Any) -> str:
+    """``installed`` (on PATH), ``source`` (runnable from the checkout),
+    ``no-runtime`` (checkout present, but its launcher is not on PATH) or
+    ``missing`` (no checkout at all)."""
+    if shutil.which(tool.script):
+        return "installed"
+    if tool.candidates():
+        return "source"
+    if tool.missing_runtime():
+        return "no-runtime"
+    return "missing"
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -202,9 +247,49 @@ def cmd_index(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _split_command(text: str) -> list[str]:
+    """Split a ``--cmd`` value the way the user's shell would have.
+
+    POSIX rules mangle Windows paths (``C:\\tools\\x.exe`` loses its
+    backslashes), so on Windows split without them and drop the quotes.
+    """
+    if os.name == "nt":
+        return [part.strip('"') for part in shlex.split(text, posix=False)]
+    return shlex.split(text)
+
+
+def _adhoc_tool(args: argparse.Namespace) -> Any:
+    """The ad-hoc tool described by ``--cmd``, or ``None`` with a usage error."""
+    try:
+        command = _split_command(args.cmd)
+        mcp_command = _split_command(args.mcp_cmd) if args.mcp_cmd else None
+    except ValueError as exc:
+        render.fail("doctor", "usage", "cannot parse --cmd: " + str(exc), "", args.format, EXIT_USAGE)
+        return None
+    if not command:
+        render.fail("doctor", "usage", "--cmd is empty", "", args.format, EXIT_USAGE)
+        return None
+    return adhoc(command, name=args.name or "", mcp_command=mcp_command)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     selected = TOOLS
-    if args.tools:
+    if args.cmd is None and (args.mcp_cmd or args.name):
+        return render.fail(
+            "doctor", "usage", "--mcp-cmd and --name only apply together with --cmd",
+            "e.g. arsenal doctor --cmd 'my-cli' --mcp-cmd 'my-mcp' --mcp", args.format, EXIT_USAGE,
+        )
+    if args.cmd is not None:
+        if args.tools:
+            return render.fail(
+                "doctor", "usage", "--cmd audits one ad-hoc command; do not also name registered tools",
+                "Drop " + ", ".join(args.tools) + " or drop --cmd.", args.format, EXIT_USAGE,
+            )
+        tool = _adhoc_tool(args)
+        if tool is None:
+            return EXIT_USAGE
+        selected = (tool,)
+    elif args.tools:
         unknown = [t for t in args.tools if t not in BY_NAME]
         if unknown:
             return render.fail(
@@ -220,7 +305,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     reports = []
     rows = []
     for tool in selected:
-        render.note("auditing " + tool.name + " (" + args.prefer + ")...", quiet=args.quiet)
+        how = "command" if tool.command else args.prefer
+        render.note("auditing " + tool.name + " (" + how + ")...", quiet=args.quiet)
         report = doctor.audit(
             tool, live=args.live, timeout=args.timeout, prefer=args.prefer,
             mcp=getattr(args, "mcp", False),
@@ -249,12 +335,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "mcp": getattr(args, "mcp", False),
             "prefer": args.prefer,
             "audited": len(reports),
+            **({"cmd": args.cmd} if args.cmd is not None else {}),
         },
     )
     render.emit(payload, args.format, args.output, title="Spec conformance", quiet=args.quiet)
 
     if args.format == "table" and args.output is None and not args.quiet:
-        _print_doctor_detail(reports, no_color=args.no_color)
+        # Escape codes are for terminals; piped into a file or a pager they are
+        # noise, so colour only when stdout is interactive.
+        _print_doctor_detail(reports, no_color=args.no_color or not sys.stdout.isatty())
 
     # A non-compliant arsenal is an API-level failure: the tools exist but do
     # not honour the contract callers were promised.
@@ -446,7 +535,10 @@ def build_manifest() -> dict[str, Any]:
         "list": ["arsenal list -f json"],
         "search": ["arsenal search 'citation' -f json"],
         "index": ["arsenal index --refresh -f json"],
-        "doctor": ["arsenal doctor --live --mcp -f json -o audit.json"],
+        "doctor": [
+            "arsenal doctor --live --mcp -f json -o audit.json",
+            "arsenal doctor --cmd 'uv run --directory ../my-mcp my-cli'",
+        ],
         "install": ["arsenal install", "arsenal install openalex bcrp"],
         "test": ["arsenal test", "arsenal test undata -f json"],
         "verify": ["arsenal verify", "arsenal verify --skip-install --live"],
@@ -464,6 +556,11 @@ def build_manifest() -> dict[str, Any]:
         "describe": ["command", "summary", "example"],
     }
     for action in parser._subparsers._group_actions if parser._subparsers else []:
+        # Subcommands are declared with ``help=``, which argparse keeps on the
+        # pseudo-actions listed in ``--help``, not on the subparser itself.
+        # Reading ``sub.description`` instead left every summary equal to the
+        # bare command name, which made the arsenal's own manifest unsearchable.
+        helps = {a.dest: a.help or "" for a in getattr(action, "_choices_actions", [])}
         for name, sub in getattr(action, "choices", {}).items():
             arguments = []
             options = []
@@ -481,7 +578,7 @@ def build_manifest() -> dict[str, Any]:
             commands.append(
                 {
                     "name": name,
-                    "summary": (sub.description or "").strip() or name,
+                    "summary": (helps.get(name) or sub.description or "").strip() or name,
                     "arguments": arguments,
                     "options": options,
                     "row_fields": row_fields.get(name, []),
@@ -536,7 +633,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Every command resolves tools through the registry, so a mislocated
     # workspace would otherwise show up as "everything is missing".
-    if not WORKSPACE_FOUND and not getattr(args, "quiet", False):
+    # `doctor --cmd` audits an explicit command and never touches the
+    # workspace, so the hint would only be noise there.
+    adhoc_only = args.command == "doctor" and getattr(args, "cmd", None) is not None
+    if not WORKSPACE_FOUND and not getattr(args, "quiet", False) and not adhoc_only:
         render.note(WORKSPACE_HINT)
 
     # Root-level flags are parsed into the same namespace, so normalise here

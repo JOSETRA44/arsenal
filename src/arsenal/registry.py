@@ -20,7 +20,12 @@ from pathlib import Path
 SPEC_FILE = "ARSENAL-SPEC.md"
 
 
-def _find_workspace() -> tuple[Path, bool]:
+def _find_workspace(
+    *,
+    here: Path | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Path, bool]:
     """Locate the directory holding the research projects.
 
     Walking up from ``__file__`` works from a source checkout but not once the
@@ -32,13 +37,17 @@ def _find_workspace() -> tuple[Path, bool]:
     Returns the path and whether it was actually *found* rather than guessed,
     so callers can say "set ARSENAL_WORKSPACE" instead of reporting every tool
     as missing and leaving the user to figure out why.
+
+    The keyword arguments exist so the search can be tested against a fake
+    directory tree instead of whatever happens to sit above the checkout.
     """
-    override = os.environ.get("ARSENAL_WORKSPACE")
+    environ = os.environ if env is None else env
+    override = environ.get("ARSENAL_WORKSPACE")
     if override:
         return Path(override).expanduser().resolve(), True
 
-    here = Path(__file__).resolve()
-    cwd = Path.cwd().resolve()
+    here = (here or Path(__file__)).resolve()
+    cwd = (cwd or Path.cwd()).resolve()
     for candidate in (*here.parents, cwd, *cwd.parents):
         if (candidate / SPEC_FILE).is_file():
             return candidate, True
@@ -89,6 +98,16 @@ class Tool:
     mcp_source: tuple[str, ...] = ()
     """How to start the MCP server straight from this checkout, when not installed."""
 
+    command: tuple[str, ...] = ()
+    """An explicit argv prefix that runs the CLI, bypassing PATH and checkout lookup.
+
+    Set only for ad-hoc tools built from ``arsenal doctor --cmd``, so a CLI can
+    be graded against the spec before (or without) being added to this table.
+    """
+
+    mcp_command: tuple[str, ...] = ()
+    """The same, for the MCP server half (``arsenal doctor --mcp-cmd``)."""
+
     @property
     def path(self) -> Path:
         return WORKSPACE / self.project_dir
@@ -100,13 +119,15 @@ class Tool:
         points — a CLI and a server — and probing the wrong one produces a
         confusing "it works" for a server that a client cannot actually reach.
         """
+        if self.mcp_command:
+            return [list(self.mcp_command)]
         installed: list[list[str]] = []
         source: list[list[str]] = []
         if self.mcp_script:
             on_path = shutil.which(self.mcp_script)
             if on_path:
                 installed.append([on_path])
-        if self.path.is_dir() and self.mcp_source:
+        if self.path.is_dir() and self.mcp_source and _launchable(self.mcp_source[0]):
             source.append([part.replace("{dir}", str(self.path)) for part in self.mcp_source])
         return (source + installed) if prefer == "source" else (installed + source)
 
@@ -147,6 +168,62 @@ class Tool:
             return ["go", "-C", str(self.path), "test", "./..."]
         return ["dotnet", "test", str(self.path), "-v", "q", "--nologo"]
 
+    def _source_routes(self) -> list[list[str]]:
+        """Every way to run the CLI from the checkout, launcher availability aside."""
+        routes: list[list[str]] = []
+        if not self.path.is_dir():
+            return routes
+        if self.runtime == "python":
+            # `uv run --directory` resolves the project's own locked env, so a
+            # source checkout works without polluting the ambient interpreter.
+            routes.append(["uv", "run", "--directory", str(self.path), self.script])
+            # On Windows a running MCP server holds an open handle to the
+            # project's console script, so the pre-run sync fails to replace it
+            # (os error 32). `--no-sync` skips that rebuild; the script is only
+            # a launcher, so it still imports the current source.
+            routes.append(["uv", "run", "--directory", str(self.path), "--no-sync", self.script])
+        elif self.runtime == "node":
+            for rel in ("dist/cli.js", "dist/index.js"):
+                entry = self.path / rel
+                if entry.is_file():
+                    routes.append(["node", str(entry)])
+        elif self.runtime == "go":
+            # `go run` compiles into the build cache, so only the first call
+            # after a change pays for compilation.
+            routes.append(["go", "-C", str(self.path), "run", "./cmd/" + self.script])
+        elif self.runtime == "dotnet":
+            for exe in self.path.glob("publish/**/" + self.script + ".exe"):
+                routes.append([str(exe)])
+                break
+            cli_project = self.path / "src" / "IAdetector.Cli"
+            if cli_project.is_dir():
+                routes.append(["dotnet", "run", "--project", str(cli_project), "--"])
+        return routes
+
+    def missing_runtime(self) -> str | None:
+        """The launcher this tool's checkout needs but PATH lacks, if that is
+        the only thing standing between the user and a working tool."""
+        if self.command or shutil.which(self.script):
+            return None
+        routes = self._source_routes()
+        if routes and not any(_launchable(argv[0]) for argv in routes):
+            return routes[0][0]
+        return None
+
+    def install_hint(self) -> str:
+        """What to type to make this tool available, in its own ecosystem."""
+        if self.command:
+            return "check the command passed to --cmd: " + " ".join(self.command)
+        missing = self.missing_runtime()
+        if missing:
+            return f"install `{missing}` (the {self.runtime} toolchain) and make sure it is on PATH"
+        if not self.path.is_dir():
+            return (
+                f"clone {self.project_dir} into {WORKSPACE}, or set ARSENAL_WORKSPACE "
+                "to the directory that holds it"
+            )
+        return "install it with:  " + " ".join(self.install_command())
+
     def candidates(self, prefer: str = "installed") -> list[list[str]]:
         """Candidate argv prefixes, best first.
 
@@ -155,41 +232,17 @@ class Tool:
         installed console script is a snapshot from whenever it was last
         installed, so auditing it would grade yesterday's code.
         """
+        if self.command:
+            return [list(self.command)]
         installed: list[list[str]] = []
-        source: list[list[str]] = []
         on_path = shutil.which(self.script)
         if on_path:
             installed.append([on_path])
-        found = source  # everything appended below is a source-checkout route
-        if not self.path.is_dir():
-            return installed
-        if self.runtime == "python":
-            # `uv run --directory` resolves the project's own locked env, so a
-            # source checkout works without polluting the ambient interpreter.
-            found.append(["uv", "run", "--directory", str(self.path), self.script])
-            # On Windows a running MCP server holds an open handle to the
-            # project's console script, so the pre-run sync fails to replace it
-            # (os error 32). `--no-sync` skips that rebuild; the script is only
-            # a launcher, so it still imports the current source.
-            found.append(
-                ["uv", "run", "--directory", str(self.path), "--no-sync", self.script]
-            )
-        elif self.runtime == "node":
-            for rel in ("dist/cli.js", "dist/index.js"):
-                entry = self.path / rel
-                if entry.is_file():
-                    found.append(["node", str(entry)])
-        elif self.runtime == "go":
-            # `go run` compiles into the build cache, so only the first call
-            # after a change pays for compilation.
-            found.append(["go", "-C", str(self.path), "run", "./cmd/" + self.script])
-        elif self.runtime == "dotnet":
-            for exe in self.path.glob("publish/**/" + self.script + ".exe"):
-                found.append([str(exe)])
-                break
-            cli_project = self.path / "src" / "IAdetector.Cli"
-            if cli_project.is_dir():
-                found.append(["dotnet", "run", "--project", str(cli_project), "--"])
+        # A source route is only a candidate if its launcher (uv, node, go,
+        # dotnet) is actually on PATH. Offering one that is not made every
+        # caller die with FileNotFoundError - one machine without Go took down
+        # `doctor`, `search` and `run` for every tool, not just the Go one.
+        source = [argv for argv in self._source_routes() if _launchable(argv[0])]
         return (source + installed) if prefer == "source" else (installed + source)
 
 
@@ -276,3 +329,28 @@ TOOLS: tuple[Tool, ...] = (
 )
 
 BY_NAME: dict[str, Tool] = {t.name: t for t in TOOLS}
+
+
+def _launchable(program: str) -> bool:
+    """Whether ``program`` can be started: an existing path, or a name on PATH."""
+    return Path(program).is_file() or shutil.which(program) is not None
+
+
+def adhoc(command: list[str], *, name: str = "", mcp_command: list[str] | None = None) -> Tool:
+    """A tool that is not in the registry, run through an explicit command.
+
+    ``name`` defaults to the last word of the command with any extension
+    dropped (``uv run --directory ../foo foo`` -> ``foo``), which is also how
+    documented examples are matched to strip the program name.
+    """
+    if not name:
+        name = Path(command[-1]).stem if command else "adhoc"
+    return Tool(
+        name=name,
+        project_dir="",
+        script=name,
+        summary="ad-hoc command: " + " ".join(command),
+        runtime="adhoc",
+        command=tuple(command),
+        mcp_command=tuple(mcp_command or ()),
+    )

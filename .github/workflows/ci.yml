@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install pytest
+        run: python -m pip install "pytest>=8"
+
+      # Hermetic: the suite never touches the research tools themselves, so it
+      # runs from a bare clone with no workspace around it.
+      - name: Test suite
+        run: python -m pytest -q
+
+      # The arsenal runs with zero dependencies, so smoke it from the checkout
+      # exactly as the README documents, against the bundled fixture CLI.
+      - name: CLI smoke test
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m arsenal --version
+          python -m arsenal describe --json > /dev/null
+          python -m arsenal -f json list > /dev/null
+          python -m arsenal doctor --cmd "python tests/fixtures/fake_cli.py" \
+            --mcp-cmd "python tests/fixtures/fake_mcp.py" --mcp
+          # The arsenal obeys the contract it audits; prove it on every push.
+          python -m arsenal doctor --cmd "python -m arsenal" --name arsenal
