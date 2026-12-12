@@ -88,11 +88,30 @@ def resolve(tool: Tool, prefer: str = "installed") -> list[str]:
     """First working argv prefix for ``tool``."""
     candidates = tool.candidates(prefer)
     if not candidates:
-        raise ToolUnavailable(
-            f"'{tool.name}' is not installed and {tool.path} is not a usable checkout. "
-            f"Install it with:  uv tool install {tool.path}"
-        )
+        raise ToolUnavailable(_unavailable_message(tool))
     return candidates[0]
+
+
+def _unavailable_message(tool: Tool) -> str:
+    """Why ``tool`` cannot run, phrased so the fix is obvious.
+
+    The three causes need different fixes - a missing runtime, a missing
+    checkout, or simply not installed - and the install command differs per
+    ecosystem, so ``uv tool install`` is not the answer for a Go or Node tool.
+    """
+    if tool.command:
+        return f"'{tool.name}': cannot start {tool.command[0]!r}. " + tool.install_hint()
+    missing = tool.missing_runtime()
+    if missing:
+        reason = (
+            f"'{tool.name}' has a checkout at {tool.path}, "
+            f"but {missing} is not installed or not on PATH."
+        )
+    elif not tool.path.is_dir():
+        reason = f"'{tool.name}' is not installed and there is no checkout at {tool.path}."
+    else:
+        reason = f"'{tool.name}' is not installed and {tool.path} is not a usable checkout."
+    return reason + " Fix: " + tool.install_hint()
 
 
 def invoke(
@@ -119,8 +138,15 @@ def invoke(
         if not _launcher_failed(last):
             return last
     assert last is not None
+    # If not even the last candidate could start, ``last.launcher_missing`` says
+    # so and callers report the tool as unavailable rather than as failing.
     return last
 
+
+# Exit status used when the program could not be started at all, as a shell
+# would report it. Never a real tool's answer, so it always means "try the next
+# candidate".
+EXIT_LAUNCH_FAILED = 127
 
 # Signatures of a launcher failing before the tool ever ran.
 _LAUNCHER_ERRORS = (
@@ -162,19 +188,31 @@ def _run_once(
             timeout=timeout,
             env=run_env,
         )
+    except UnsafeBatchArgument as exc:
+        return Invocation(tool=tool.name, argv=argv, exit_code=2, stdout="", stderr=str(exc))
     except FileNotFoundError:
         # A source checkout whose runtime (uv, go, node, dotnet) is not
-        # installed. Raising here used to crash the whole audit or search.
+        # installed, or a --cmd that names nothing. Raising here used to crash
+        # the whole audit or search.
         return Invocation(
             tool=tool.name,
             argv=argv,
-            exit_code=127,
+            exit_code=EXIT_LAUNCH_FAILED,
             stdout="",
             stderr=f"{prefix[0]} is not installed or not on PATH",
             launcher_missing=True,
         )
-    except UnsafeBatchArgument as exc:
-        return Invocation(tool=tool.name, argv=argv, exit_code=2, stdout="", stderr=str(exc))
+    except OSError as exc:
+        # PermissionError for a non-executable file, and the like: the tool
+        # never ran either, so report it as data, not as a crash.
+        return Invocation(
+            tool=tool.name,
+            argv=argv,
+            exit_code=EXIT_LAUNCH_FAILED,
+            stdout="",
+            stderr=f"cannot start {argv[0]!r}: {exc.strerror or exc}",
+            launcher_missing=True,
+        )
     except subprocess.TimeoutExpired as exc:
         return Invocation(
             tool=tool.name,

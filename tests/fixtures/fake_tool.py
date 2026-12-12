@@ -11,7 +11,10 @@ its real subprocess paths without a network or an API key.
 
 ``FAKE_TOOL_STATE`` names a directory for the disk cache; without it nothing is
 cached, which is itself a useful failure to audit. ``FAKE_TOOL_HANG=<seconds>``
-makes the CLI print a line and then stall, to exercise timeouts. Stdlib only.
+makes the CLI print a line and then stall, to exercise timeouts.
+``FAKE_TOOL_BREAK=count`` reports a count that disagrees with the rows, and
+``FAKE_TOOL_BREAK=describe`` makes ``describe --json`` fail, so the audit can be
+shown to catch both. Stdlib only.
 """
 
 from __future__ import annotations
@@ -70,7 +73,7 @@ def _envelope(command: str, rows: list[dict], cached: bool) -> dict:
         "source": NAME,
         "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "cached": cached,
-        "count": len(rows),
+        "count": len(rows) + (1 if os.environ.get("FAKE_TOOL_BREAK") == "count" else 0),
         "meta": {},
         "data": {},
         "rows": rows,
@@ -115,6 +118,9 @@ def cli(args: list[str]) -> int:
         return 0
     command, rest = args[0], args[1:]
     if command == "describe":
+        if os.environ.get("FAKE_TOOL_BREAK") == "describe":
+            sys.stderr.write("error: describe is broken\n")
+            return 1
         sys.stdout.write(json.dumps(MANIFEST) + "\n")
         return 0
     if command == "series":

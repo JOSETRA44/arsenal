@@ -111,7 +111,7 @@ def audit(
     try:
         help_run = invoke(tool, ["--help"], timeout=timeout, prefer=prefer)
     except ToolUnavailable as exc:
-        report.add("available", "fail", str(exc), hint=f"uv tool install {tool.path}")
+        report.add("available", "fail", str(exc), hint=tool.install_hint())
         return report
 
     if help_run.launcher_missing:
@@ -119,7 +119,10 @@ def audit(
             "available",
             "fail",
             help_run.stderr,
-            hint=f"Install the {tool.runtime} toolchain, or install {tool.name} onto PATH.",
+            # An ad-hoc --cmd has no toolchain to install: point at the command.
+            hint=tool.install_hint()
+            if tool.command
+            else f"Install the {tool.runtime} toolchain, or install {tool.name} onto PATH.",
         )
         return report
     report.add("available", "pass", " ".join(help_run.argv[:-1]))
@@ -155,7 +158,9 @@ def _check_mcp(report: Report, tool: Tool, timeout: int, prefer: str) -> None:
             "mcp",
             "fail",
             "no MCP server entry point found",
-            hint="Install the project, or check mcp_script/mcp_source in registry.py.",
+            hint="Pass --mcp-cmd with the command that starts the server."
+            if tool.command
+            else "Install the project, or check mcp_script/mcp_source in registry.py.",
         )
         return
 
@@ -365,7 +370,7 @@ def _check_live(
         report.add("live", "skip", "manifest declares no runnable example")
         return
 
-    args = _example_args(example, tool.script)
+    args = _example_args(example, tool.script, str(manifest.get("name") or ""))
     if args is None:
         report.add("live.envelope", "warn", "could not parse example: " + example)
         return
@@ -528,7 +533,7 @@ LOCAL_COMMANDS = {
 }
 
 
-def _example_args(example: str, script: str) -> list[str] | None:
+def _example_args(example: str, script: str, alias: str = "") -> list[str] | None:
     """Strip the program name off a documented example, keeping its arguments.
 
     Examples are written the way a human would type them, so they may be piped
@@ -557,8 +562,12 @@ def _example_args(example: str, script: str) -> list[str] | None:
     if not parts:
         return None
     head = parts[0]
-    if head == script or head.endswith("/" + script) or head.endswith(script + ".exe"):
-        parts = parts[1:]
+    # ``alias`` is the manifest's own name, which is how examples are usually
+    # written even when the tool was reached through some other command.
+    for name in filter(None, (script, alias)):
+        if head == name or head.endswith("/" + name) or head.endswith(name + ".exe"):
+            parts = parts[1:]
+            break
     # Formats and output paths are supplied by the caller, so drop any the
     # example pinned - otherwise we would grade the envelope of a CSV file.
     cleaned: list[str] = []

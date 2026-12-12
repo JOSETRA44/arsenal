@@ -36,6 +36,13 @@ contract. `arsenal` closes both gaps.
 It has zero runtime dependencies, on purpose: it has to run from a bare
 checkout in order to audit tools that are not installed yet.
 
+> **Where the spec lives.** `ARSENAL-SPEC.md` sits in the workspace root, next
+> to the tool checkouts, not in this repository. The arsenal finds the
+> workspace by looking for that file above itself or above the current
+> directory; set `ARSENAL_WORKSPACE=/path/to/MCPs` to point at it explicitly.
+> [What the doctor checks](#what-the-doctor-checks) below lists every rule the
+> audit actually enforces, so this repository is readable on its own.
+
 ## Install
 
 Requires Python 3.11 or newer.
@@ -78,6 +85,15 @@ export ARSENAL_WORKSPACE=/path/to/MCPs
 Without a workspace every tool shows as `missing` (unless it is installed on
 PATH) and `arsenal` prints a note saying how to fix it.
 
+Each tool also needs its own runtime to run from source: `uv` for the Python
+tools, `node`/`npm` for `consultdn`, `go` for `mef`, `dotnet` for `iadetector`.
+A missing runtime only affects the tools that need it: they are reported as
+unavailable, with the fix, and everything else keeps working.
+
+Global flags (`-f/--format`, `-o/--output`, `-q/--quiet`, `--no-color`) work
+before or after the subcommand: `arsenal -f json list` and `arsenal list -f json`
+are the same.
+
 ## Commands
 
 ### `arsenal list` — what exists
@@ -91,7 +107,14 @@ scopus      installed  required  python   academic, bibliometrics, h-index      
 bcrp        installed  none      python   economics, peru, time-series, macro      Peru central bank time series...
 ```
 
-`status` is `installed` (on PATH), `source` (checkout only), or `missing`.
+`status` is one of:
+
+| status | meaning |
+|---|---|
+| `installed` | the tool's console script is on PATH |
+| `source` | not installed, but runnable from its checkout |
+| `no-runtime` | the checkout is there, but its launcher (`uv`, `node`, `go`, `dotnet`) is not on PATH |
+| `missing` | no checkout under the workspace |
 
 ### `arsenal search <term>` — which command answers this?
 
@@ -106,10 +129,19 @@ arsenal search "exchange rate"
 arsenal search peru
 ```
 
+Matching is a case-insensitive substring match, so `"exchange rate"` must appear
+as written somewhere in a tool's tags or summary, or in a command's name,
+summary or row fields.
+
 `arsenal index` shows the aggregated manifest itself, and `arsenal index
---refresh` rebuilds it. The index is cached in `~/.cache/research-arsenal/` and
-rebuilt automatically when the registered tools, the workspace or `--prefer`
-change; after changing a tool's own commands, pass `--refresh`.
+--refresh` rebuilds it. The index is cached in
+`~/.cache/research-arsenal/index.json`. The cache remembers which workspace and
+which `--prefer` it was built for and is rebuilt when either changes. Tools
+added to the registry since the last build, and tools that were unavailable
+then but can run now, are probed on the next search without a full rebuild;
+tools removed from the registry drop out. What it cannot notice is a tool whose
+manifest changed (a new command, a renamed field), because checking would mean
+running every tool. Run `arsenal index --refresh` after changing a tool's CLI.
 
 ### `arsenal doctor` — is the arsenal actually consistent?
 
@@ -137,6 +169,53 @@ Findings are graded `pass` / `warn` / `fail`. Only `fail` breaks compliance —
 a tool with no external API genuinely has no auth or rate-limit exit path, so
 an undocumented code 4 is a `warn`, not a defect.
 
+### `arsenal doctor --cmd` — audit a CLI that is not registered
+
+The registry decides what `doctor` audits by default. `--cmd` grades any command
+instead, so a new CLI can be checked against the spec *before* it is added to
+the registry, or from its own project's CI:
+
+```bash
+arsenal doctor --cmd "uv run --directory ../my-mcp my-cli"
+arsenal doctor --cmd "node dist/cli.js" --name mytool --live
+arsenal doctor --cmd "uv run my-cli" --mcp-cmd "uv run my-mcp" --mcp -f json
+```
+
+Every check is the same as for a registered tool. `--name` sets the name used in
+the report, which defaults to the command's last word. The live check strips
+that name, or the manifest's own `name`, from the front of the documented
+example. `--mcp-cmd` is the command that starts the matching MCP server, and
+`--mcp` needs it. `--cmd` cannot be combined with registered tool names.
+
+The command is split like a shell would split it (POSIX rules; on Windows,
+backslashes are kept and double quotes removed). It is executed directly, not
+through a shell, so pipes and redirections do not work.
+
+### What the doctor checks
+
+These are the rules `src/arsenal/doctor.py` enforces, which is the part of
+`ARSENAL-SPEC.md` that is checked rather than just promised:
+
+| check | passes when | otherwise |
+|---|---|---|
+| `available` | the tool can be started (installed, from source, or `--cmd`) | fail, with the install command for that tool's ecosystem |
+| `help` | `--help` exits 0 | fail |
+| `describe` | `describe --json` exits 0 and prints a JSON object (bare, or inside the envelope's `data`) | fail |
+| `manifest.keys` | the manifest has `name`, `version`, `source`, `formats`, `exit_codes`, `commands` | fail |
+| `formats` | `formats` includes `table`, `json`, `jsonl`, `csv`, `md` (extras allowed) | fail |
+| `exit_codes` | codes 0–6 are all documented | warn |
+| `commands` | there is at least one command, and each has `name` and `summary` | fail |
+| `examples` | at least one command carries an example | warn |
+| `live.envelope` (`--live`) | one example run with `--format json` returns `ok`, `command`, `source`, `fetched_at`, `cached`, `count`, `data`, `rows`, or a well-formed error envelope | fail |
+| `live.count` (`--live`) | `count == len(rows)` | fail |
+| `live.cache` (`--live`) | the same call repeated reports `cached: true` | warn if `cached` is false; fail if the second call returns no envelope |
+| `mcp` (`--mcp`) | `initialize` + `tools/list` succeed over stdio | warn if the server exits 4 (missing credentials); fail otherwise |
+| `mcp.tools` (`--mcp`) | the server lists tools and each has a description | warn |
+
+The live check runs the first example of a command that calls the network. A
+command opts out with `"network": false` in the manifest; commands such as
+`cache`, `describe` or `config` are skipped by name.
+
 ### `arsenal install` / `arsenal test` / `arsenal verify` — the whole set at once
 
 Eight projects across four ecosystems (Python, Node, .NET, Go) means eight
@@ -152,8 +231,22 @@ arsenal verify --skip-install    # when everything is already installed
 ```
 
 One project failing never stops the rest: each step is reported with its exit
-code and the most useful line of its output, so seven passing and one broken reads
-as seven passing and one broken.
+code and the most useful line of its output, so seven passing and one broken
+reads as seven passing and one broken. A project whose checkout is missing is
+reported as such instead of being handed to its installer.
+
+What "install" means differs per ecosystem, and only some of them put a command
+on PATH:
+
+| runtime | install runs | test runs |
+|---|---|---|
+| python | `uv tool install --force <dir>` (CLI and MCP server on PATH) | `uv run --directory <dir> --no-sync pytest -q` |
+| node | `npm install --prefix <dir>`, then `npm run build --prefix <dir>` (dependencies and `dist/`; nothing goes on PATH) | `npm test --prefix <dir>` |
+| go | `go -C <dir> install ./cmd/...` (binaries in `GOPATH/bin`) | `go -C <dir> test ./...` |
+| dotnet | `dotnet build <dir>` (nothing goes on PATH) | `dotnet test <dir>` |
+
+Tools that are not on PATH are still run from their checkout, which is why
+`list` reports them as `source`.
 
 ### `arsenal doctor --mcp` — does a client actually reach it?
 
@@ -204,17 +297,21 @@ follow yourself is how specs rot.
 | 0 | ok |
 | 1 | one or more tools are not spec-compliant |
 | 2 | usage error |
-| 3 | tool not installed |
+| 3 | tool not available (`run`): not installed, no checkout, or its runtime is missing |
 | 4–6 | n/a — the arsenal makes no authenticated or network calls of its own |
 
 ## Adding a tool
 
-Append one `Tool` entry to `src/arsenal/registry.py`. The registry is data, not
-code: the index, the audit and the runner are all driven off that table, and
-`test_registry_points_at_directories_that_exist` will catch a typo in the path.
+First make the tool satisfy the spec, checking it with
+`arsenal doctor --cmd "<how you run it>" --live` while it is still outside the
+registry.
 
-Then make the tool itself satisfy `ARSENAL-SPEC.md`, and confirm it with
-`arsenal doctor <name> --live`.
+Then append one `Tool` entry to `src/arsenal/registry.py`. The registry is data,
+not code: the index, the audit and the runner are all driven off that table.
+Inside the real workspace, `test_registry_points_at_directories_that_exist`
+catches a typo in the path. That test is skipped where there is no workspace,
+for example in CI. Confirm with `arsenal doctor <name> --live`. The next
+`arsenal search` picks the new tool up without `--refresh`.
 
 ## Development
 
@@ -225,19 +322,23 @@ uv run ruff check .
 uv run mypy
 ```
 
-The suite is hermetic: it never calls a real tool or the network. Rendering,
-manifest grading, example parsing and index search are tested as units;
-`tests/test_cli_e2e.py` then runs the real `arsenal` entry point as a separate
-process against `tests/fixtures/fake_tool.py`, a stand-in tool that follows the
-contract and speaks MCP over stdio. Two checks need the real workspace (that
-every registered project directory exists) and are skipped elsewhere, with the
-reason shown by `pytest -rs`.
+The suite is hermetic: it never calls a real tool or the network, and it does
+not depend on the workspace around the checkout, so it passes from a bare
+clone. Rendering, manifest grading, example parsing, index search and caching
+are tested as units; `tests/test_cli_e2e.py` and `tests/test_doctor_cmd.py`
+then drive the real entry point against `tests/fixtures/fake_tool.py`, a
+stand-in tool that follows the contract and speaks MCP over stdio, and
+`tests/test_regressions.py` holds one test per fixed defect. Two checks need the
+real workspace (that every registered project directory exists, and that the
+spec file is found) and are skipped elsewhere, with the reason shown by
+`pytest -rs`.
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request: ruff and
 mypy; the suite on Python 3.11 to 3.14 on Linux plus Windows and macOS; a build
 of the sdist and wheel that installs the wheel alone into a clean virtualenv and
-smoke-tests the installed `arsenal` (`scripts/smoke_installed.py`); and a type
-check and static build of the docs site in `docs/`.
+smoke-tests the installed `arsenal` (`scripts/smoke_installed.py`), including a
+`doctor --cmd ... --live --mcp` audit of the fixture tool and the arsenal's
+audit of itself; and a type check and static build of the docs site in `docs/`.
 
 ## License
 

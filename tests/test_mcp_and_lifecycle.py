@@ -192,6 +192,23 @@ class TestHandshakeShape:
         assert not Handshake(ok=True).needs_credentials
 
 
+@pytest.fixture
+def fake_checkouts(tmp_path, monkeypatch):
+    """Point the registry at a workspace where every project directory exists.
+
+    The lifecycle refuses to run anything for a project that is not on disk,
+    so these tests supply empty checkouts instead of depending on the real
+    workspace being cloned next to this repository.
+    """
+    from arsenal import registry
+
+    for tool in registry.TOOLS:
+        (tmp_path / tool.project_dir).mkdir()
+    monkeypatch.setattr(registry, "WORKSPACE", tmp_path)
+    return tmp_path
+
+
+@pytest.mark.usefixtures("fake_checkouts")
 class TestLifecycle:
     def test_a_failing_step_is_reported_rather_than_raised(self, monkeypatch):
         from arsenal.registry import BY_NAME
@@ -249,16 +266,19 @@ class TestCommands:
         assert tool.install_command()[0] == runner
         assert tool.test_command()[0] in (runner, "npx")
 
-    def test_go_runtime_runs_inside_the_module_with_go_dash_c(self):
+    def test_go_runtime_runs_inside_the_module_with_go_dash_c(self, fake_checkouts, monkeypatch):
         """`go run ./cmd/x` only resolves from inside the module, so every Go
         route must carry `-C <project dir>` rather than relying on our cwd."""
+        from arsenal import registry
         from arsenal.registry import BY_NAME
 
+        # Pretend Go is installed and the CLI is not, whatever this machine has.
+        monkeypatch.setattr(
+            registry.shutil, "which", lambda name, *a, **k: "/usr/bin/go" if name == "go" else None
+        )
         tool = BY_NAME["mef"]
         assert tool.install_command()[:3] == ["go", "-C", str(tool.path)]
         assert tool.test_command()[-1] == "./..."
-        if not tool.path.is_dir():
-            pytest.skip("MEF-mcp checkout not present")
         cli = tool.candidates("source")[0]
         server = tool.mcp_candidates("source")[0]
         assert cli == ["go", "-C", str(tool.path), "run", "./cmd/mef"]
@@ -302,7 +322,7 @@ class TestInstallLockHazard:
         result = lifecycle.StepResult("bcrp", "install", True, 0, 1.0, "")
         assert not lifecycle._install_lock_failure(result)
 
-    def test_the_reported_detail_names_the_cause_and_the_fix(self, monkeypatch):
+    def test_the_reported_detail_names_the_cause_and_the_fix(self, fake_checkouts, monkeypatch):
         from arsenal.registry import BY_NAME
 
         tool = BY_NAME["bcrp"]

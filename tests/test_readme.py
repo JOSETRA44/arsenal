@@ -40,7 +40,11 @@ def test_the_readme_documents_some_commands():
 
 
 def test_the_tool_table_matches_the_registry():
-    listed = re.findall(r"^\| `([a-z]+)` \|", README, re.M)
+    # Only the table headed "| Tool |": other tables (list statuses, checks)
+    # also start their rows with a backticked word.
+    table = re.search(r"^\| Tool \|.*?\n((?:\|.*\n)+)", README, re.M)
+    assert table, "README has no tool table"
+    listed = re.findall(r"^\| `([a-z]+)` \|", table.group(1), re.M)
     assert listed == [tool.name for tool in TOOLS]
 
 

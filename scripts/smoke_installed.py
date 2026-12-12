@@ -8,14 +8,16 @@ was installed, from a directory outside the repository:
 It drives the ``arsenal`` console script of that virtualenv against the fake
 tool in ``tests/fixtures`` - no network, no API keys, no sibling repositories -
 and checks what a user would notice: the script exists and starts, the package
-really has zero runtime dependencies, discovery and search find the tool, and
-the audit grades it through the CLI, live and MCP tiers.
+really has zero runtime dependencies, discovery and search find the tool, the
+audit grades it through the CLI, live and MCP tiers - both as a registered tool
+and through ``doctor --cmd`` - and the arsenal passes its own audit.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 import sysconfig
@@ -99,6 +101,27 @@ def main() -> int:
             check(statuses.get(name) == "pass", f"doctor check {name} passes")
 
         run("doctor", "scopus", "-f", "json", expect=1)
+
+        # `doctor --cmd` grades a CLI that is not in the registry, through the
+        # same shims a user's PATH would hold.
+        windows = sys.platform == "win32"
+
+        def as_cmd(path: Path | str) -> str:
+            # --cmd is split like a shell would, so quote paths with spaces.
+            return f'"{path}"' if windows else shlex.quote(str(path))
+
+        bin_dir = Path(tmp) / "bin"
+        suffix = ".cmd" if windows else ""
+        adhoc = json.loads(run(
+            "doctor", "--cmd", as_cmd(bin_dir / ("bcrp" + suffix)),
+            "--mcp-cmd", as_cmd(bin_dir / ("bcrp-mcp" + suffix)),
+            "--live", "--mcp", "-f", "json",
+        ).stdout)["data"]["reports"][0]
+        check(adhoc["compliant"], "doctor --cmd grades the fixture tool compliant")
+
+        # The arsenal obeys the contract it audits.
+        run("doctor", "--cmd", as_cmd(exe), "--name", "arsenal", "-f", "json")
+        check(True, "the installed arsenal passes its own audit")
 
         env["FAKE_TOOL_EXIT"] = "5"
         echoed = run("run", "bcrp", "echo", "a", "--", "b c", expect=5).stdout

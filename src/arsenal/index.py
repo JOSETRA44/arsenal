@@ -1,14 +1,18 @@
 """Aggregate every tool's ``describe --json`` manifest into one searchable index.
 
-An agent facing a research question does not know which of the registered CLIs answers
-it. The index turns "who can give me citation counts?" into a lookup instead of
-one ``--help`` invocation per tool, and it caches the answer so the lookup is free.
+An agent facing a research question does not know which of the registered
+CLIs answers it. The index turns "who can give me citation counts?" into a
+lookup instead of one ``--help`` per tool, and it caches the answer so the
+lookup is free.
 
-The cache is reused only while it still describes the same setup: the same
-registered tools, the same workspace and the same ``--prefer`` mode. Changing
-any of those rebuilds it. A tool that changes its own commands without any of
-that changing needs ``--refresh``, because finding out would mean asking every
-tool again - which is exactly the cost the cache exists to avoid.
+The cache records what it was built from: the workspace, the ``--prefer`` mode
+and the registered tools. A cache built for another workspace or ``--prefer`` is
+rebuilt rather than silently reused. Within a matching cache only the tools
+that need it are probed again - tools added to the registry since the last
+build, and tools that were unavailable then but can run now - and tools
+removed from the registry drop out. A tool that changes its own commands
+without any of that changing needs ``--refresh``, because finding out would mean
+asking every tool again - which is exactly the cost the cache exists to avoid.
 """
 
 from __future__ import annotations
@@ -116,7 +120,7 @@ def probe(tool: Tool, *, timeout: int = 60, prefer: str = "source") -> Entry:
 
 
 def fingerprint(tools: Iterable[Tool], prefer: str) -> dict[str, Any]:
-    """What a cached index was built from; any difference makes it stale.
+    """What a cached index was built from, so :func:`load` can tell it is stale.
 
     Before this existed the cache was trusted forever: a tool appended to the
     registry never showed up in ``arsenal search``, and an index probed with
@@ -130,10 +134,10 @@ def fingerprint(tools: Iterable[Tool], prefer: str) -> dict[str, Any]:
 
 
 def build(
-    tools: Iterable[Tool] = TOOLS, *, timeout: int = 60, prefer: str = "source"
+    tools: Iterable[Tool] | None = None, *, timeout: int = 60, prefer: str = "source"
 ) -> dict[str, Any]:
     """Probe every tool and assemble the index document."""
-    tools = tuple(tools)
+    tools = tuple(TOOLS if tools is None else tools)
     entries = [probe(tool, timeout=timeout, prefer=prefer).to_dict() for tool in tools]
     return {
         "index_version": INDEX_VERSION,
@@ -143,23 +147,68 @@ def build(
     }
 
 
-def load(*, refresh: bool = False, timeout: int = 60, prefer: str = "source") -> dict[str, Any]:
-    """Return the index, rebuilding it when missing, stale or explicitly refreshed."""
+def load(
+    *,
+    refresh: bool = False,
+    timeout: int = 60,
+    prefer: str = "source",
+    tools: Iterable[Tool] | None = None,
+) -> dict[str, Any]:
+    """Return the index, rebuilding whatever is missing, stale or explicitly refreshed.
+
+    Reusing a cache built for another workspace or another ``--prefer`` used to
+    be silent: ``search --prefer installed`` answered from the source index,
+    and a tool newly added to the registry stayed invisible until the user
+    happened to pass ``--refresh``.
+    """
+    tools = tuple(TOOLS if tools is None else tools)
     path = cache_path()
+    cached: Any = None
     if not refresh and path.is_file():
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             cached = None
-        if (
-            isinstance(cached, dict)
-            and cached.get("index_version") == INDEX_VERSION
-            and cached.get("built_from") == fingerprint(TOOLS, prefer)
-        ):
-            return cached
-    document = build(TOOLS, timeout=timeout, prefer=prefer)
+    if not _reusable(cached, prefer):
+        document = build(tools, timeout=timeout, prefer=prefer)
+        save(document)
+        return document
+
+    by_name = {raw.get("tool"): raw for raw in cached.get("tools") or [] if isinstance(raw, dict)}
+    merged: list[dict[str, Any]] = []
+    changed = set(by_name) != {t.name for t in tools}
+    for tool in tools:
+        raw = by_name.get(tool.name)
+        if raw is None or (not raw.get("available") and tool.candidates(prefer)):
+            raw = probe(tool, timeout=timeout, prefer=prefer).to_dict()
+            changed = True
+        merged.append(raw)
+    if not changed:
+        return cached
+    document = {
+        **cached,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "built_from": fingerprint(tools, prefer),
+        "tools": merged,
+    }
     save(document)
     return document
+
+
+def _reusable(cached: Any, prefer: str) -> bool:
+    """Whether ``cached`` was built for this workspace and ``--prefer`` mode.
+
+    Differences in the tool list do not disqualify it: :func:`load` probes only
+    the newcomers and drops the tools that left.
+    """
+    if not isinstance(cached, dict) or cached.get("index_version") != INDEX_VERSION:
+        return False
+    built_from = cached.get("built_from")
+    return (
+        isinstance(built_from, dict)
+        and built_from.get("workspace") == str(registry.WORKSPACE)
+        and built_from.get("prefer") == prefer
+    )
 
 
 def save(document: dict[str, Any]) -> Path:

@@ -8,7 +8,7 @@ import pytest
 
 from arsenal import index, registry
 from arsenal.cli import build_manifest, build_parser
-from arsenal.registry import BY_NAME, TOOLS
+from arsenal.registry import BY_NAME, TOOLS, Tool
 from arsenal.runner import Invocation
 
 
@@ -33,13 +33,22 @@ def test_registry_points_at_directories_that_exist():
     assert missing == [], "registry references non-existent directories: " + str(missing)
 
 
-def test_source_preference_reorders_candidates():
-    tool = BY_NAME["undata"]
+def test_source_preference_reorders_candidates(tmp_path, monkeypatch):
+    # Hermetic: a fake checkout plus a fake installed script, so both routes
+    # exist regardless of what is on this machine. The old version read the
+    # real workspace and failed whenever the tool was not also installed.
+    (tmp_path / "demo-mcp").mkdir()
+    installed = str(tmp_path / "bin" / "demo")
+    monkeypatch.setattr(registry, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(
+        registry.shutil, "which", lambda name: installed if name == "demo" else "/usr/bin/" + name
+    )
+    tool = Tool(name="demo", project_dir="demo-mcp", script="demo", summary="s")
     installed_first = tool.candidates("installed")
     source_first = tool.candidates("source")
-    if len(installed_first) > 1:
-        assert installed_first != source_first
-        assert source_first[0] != installed_first[0]
+    assert installed_first[0] == [installed]
+    assert source_first[0][:2] == ["uv", "run"]
+    assert sorted(map(tuple, installed_first)) == sorted(map(tuple, source_first))
 
 
 def test_invocation_json_returns_none_for_table_output():
@@ -179,31 +188,40 @@ def test_workspace_env_override_wins(monkeypatch, tmp_path):
         importlib.reload(registry)
 
 
-def test_workspace_is_found_by_the_spec_file_above_the_cwd(monkeypatch, tmp_path):
-    # Installed as a tool, the package is nowhere near the projects, so the
-    # current directory's ancestors are what find the workspace.
-    monkeypatch.delenv("ARSENAL_WORKSPACE", raising=False)
-    monkeypatch.setattr(registry, "__file__", str(tmp_path / "site" / "a" / "b" / "registry.py"))
-    (tmp_path / "ws").mkdir()
-    (tmp_path / "ws" / registry.SPEC_FILE).write_text("spec", encoding="utf-8")
-    nested = tmp_path / "ws" / "some-project" / "src"
-    nested.mkdir(parents=True)
-    monkeypatch.chdir(nested)
-    assert registry._find_workspace() == ((tmp_path / "ws").resolve(), True)
+def test_workspace_is_found_by_the_spec_file(tmp_path):
+    # Hermetic: the package and the current directory are placed in a fake
+    # tree, instead of asserting on whatever happens to sit above the checkout.
+    workspace = tmp_path / "MCPs"
+    package = workspace / "arsenal" / "src" / "arsenal" / "registry.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("")
+    (workspace / registry.SPEC_FILE).write_text("# spec")
+    found, ok = registry._find_workspace(here=package, cwd=tmp_path, env={})
+    assert ok and found == workspace.resolve()
 
 
-def test_a_missing_workspace_is_reported_as_a_guess(monkeypatch, tmp_path):
-    # "found=False" is what makes the CLI print the ARSENAL_WORKSPACE hint
-    # instead of listing every tool as missing without saying why.
-    monkeypatch.delenv("ARSENAL_WORKSPACE", raising=False)
-    monkeypatch.setattr(registry, "__file__", str(tmp_path / "site" / "a" / "b" / "registry.py"))
-    monkeypatch.chdir(tmp_path)
-    _, found = registry._find_workspace()
-    assert found is False
+def test_workspace_is_found_from_the_current_directory(tmp_path):
+    # Installed as a tool, the package lives far from the projects; running
+    # from inside the workspace must still find it.
+    workspace = tmp_path / "MCPs"
+    inner = workspace / "openalex-mcp" / "src"
+    inner.mkdir(parents=True)
+    (workspace / registry.SPEC_FILE).write_text("# spec")
+    elsewhere = tmp_path / "site-packages" / "a" / "b" / "arsenal" / "registry.py"
+    elsewhere.parent.mkdir(parents=True)
+    found, ok = registry._find_workspace(here=elsewhere, cwd=inner, env={})
+    assert ok and found == workspace.resolve()
+
+
+def test_workspace_reports_a_guess_when_no_spec_exists(tmp_path):
+    here = tmp_path / "a" / "b" / "c" / "d" / "registry.py"
+    here.parent.mkdir(parents=True)
+    _, ok = registry._find_workspace(here=here, cwd=tmp_path, env={})
+    assert not ok
 
 
 @needs_real_workspace
-def test_workspace_is_found_by_the_spec_file():
+def test_the_real_workspace_holds_the_spec_file():
     from arsenal.registry import SPEC_FILE, WORKSPACE
 
     assert (WORKSPACE / SPEC_FILE).is_file(), (
@@ -265,6 +283,14 @@ class TestIndexCache:
             return _cache_doc([t.name for t in tools], prefer)
 
         monkeypatch.setattr(index, "build", fake_build)
+        probes = []
+
+        def fake_probe(tool, *, timeout, prefer):
+            probes.append(tool.name)
+            return index.Entry(tool=tool.name, available=False, summary="", tags=(), auth="none")
+
+        monkeypatch.setattr(index, "probe", fake_probe)
+        self.probes = probes
         return path, builds
 
     def test_a_matching_cache_is_reused(self, cache):
@@ -273,14 +299,20 @@ class TestIndexCache:
         index.load(prefer="source")
         assert builds == []
 
-    def test_a_tool_added_to_the_registry_rebuilds_the_index(self, cache):
+    def test_a_tool_added_to_the_registry_is_probed_without_a_rebuild(self, cache):
         # Regression: the cache was trusted forever, so a newly registered
-        # tool never appeared in `arsenal search`.
+        # tool never appeared in `arsenal search`. Only the newcomer is probed;
+        # the tools already cached are not asked again.
         path, builds = cache
         older = [t.name for t in TOOLS][:-1]
-        path.write_text(json.dumps(_cache_doc(older)), encoding="utf-8")
-        index.load(prefer="source")
-        assert builds == ["source"]
+        doc = _cache_doc(older)
+        doc["tools"] = [{"tool": name, "available": True} for name in older]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        document = index.load(prefer="source")
+        assert builds == []
+        assert self.probes == [TOOLS[-1].name]
+        assert [e["tool"] for e in document["tools"]] == [t.name for t in TOOLS]
+        assert document["built_from"]["tools"] == [t.name for t in TOOLS]
 
     def test_a_different_prefer_mode_rebuilds_the_index(self, cache):
         path, builds = cache

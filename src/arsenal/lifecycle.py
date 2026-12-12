@@ -1,9 +1,9 @@
 """Install every server, and run every server's tests, from one place.
 
-Eight projects across four ecosystems means eight different install
-incantations and eight different test runners. Remembering which is which is
-exactly the friction that stops someone verifying their setup, so this reduces
-all of it to ``arsenal install`` and ``arsenal test``.
+Eight projects across four ecosystems (uv, npm, Go, .NET) means eight
+different install incantations and eight different test runners. Remembering
+which is which is exactly the friction that stops someone verifying their
+setup, so this reduces all of it to ``arsenal install`` and ``arsenal test``.
 
 Both report per-project rather than aborting on the first failure: when six
 work and one does not, that is far more useful than a single stack trace.
@@ -55,6 +55,21 @@ def resolve(argv: list[str]) -> list[str]:
         return argv
     found = shutil.which(argv[0])
     return [found, *argv[1:]] if found else argv
+
+
+def _no_checkout(tool: Tool, step: str) -> StepResult | None:
+    """A clear failure for a project that is not on disk at all.
+
+    Without this the runner is handed a path that does not exist and reports
+    whatever it makes of that - uv, npm, go and dotnet each phrase it
+    differently, and none of them say "this directory is missing".
+    """
+    if tool.path.is_dir():
+        return None
+    return StepResult(
+        tool.name, step, False, 3, 0.0,
+        f"no checkout at {tool.path} - clone {tool.project_dir} there, or set ARSENAL_WORKSPACE",
+    )
 
 
 def _run(tool: Tool, step: str, argv: list[str], timeout: int) -> StepResult:
@@ -137,6 +152,10 @@ def install_all(
     for tool in tools:
         if on_step:
             on_step(f"installing {tool.name}...")
+        missing = _no_checkout(tool, "install")
+        if missing is not None:
+            results.append(missing)
+            continue
         result = _run(tool, "install", tool.install_command(), timeout)
         if _install_lock_failure(result):
             # Say what actually happened, and warn that the tool may now be
@@ -174,6 +193,10 @@ def test_all(
     for tool in tools:
         if on_step:
             on_step(f"testing {tool.name}...")
+        missing = _no_checkout(tool, "test")
+        if missing is not None:
+            results.append(missing)
+            continue
         started = time.monotonic()
         argv = resolve(tool.test_command())
         try:
