@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import sys
 
 import pytest
 
-from arsenal import index
+from arsenal import index, registry
 from arsenal.cli import build_manifest, build_parser
 from arsenal.registry import BY_NAME, TOOLS
 from arsenal.runner import Invocation
@@ -19,8 +18,17 @@ def test_every_tool_name_is_unique_and_indexed():
     assert set(BY_NAME) == set(names)
 
 
+needs_real_workspace = pytest.mark.skipif(
+    not registry.WORKSPACE_FOUND,
+    reason="no ARSENAL-SPEC.md workspace around this checkout: the sibling tool "
+    "repositories are not here (e.g. in CI), so there is nothing to compare against",
+)
+
+
+@needs_real_workspace
 def test_registry_points_at_directories_that_exist():
-    # A typo in project_dir would silently downgrade a tool to "missing".
+    # A typo in project_dir would silently downgrade a tool to "missing". This
+    # can only be judged against the real workspace on a maintainer's machine.
     missing = [t.name for t in TOOLS if not t.path.is_dir()]
     assert missing == [], "registry references non-existent directories: " + str(missing)
 
@@ -171,9 +179,124 @@ def test_workspace_env_override_wins(monkeypatch, tmp_path):
         importlib.reload(registry)
 
 
+def test_workspace_is_found_by_the_spec_file_above_the_cwd(monkeypatch, tmp_path):
+    # Installed as a tool, the package is nowhere near the projects, so the
+    # current directory's ancestors are what find the workspace.
+    monkeypatch.delenv("ARSENAL_WORKSPACE", raising=False)
+    monkeypatch.setattr(registry, "__file__", str(tmp_path / "site" / "a" / "b" / "registry.py"))
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws" / registry.SPEC_FILE).write_text("spec", encoding="utf-8")
+    nested = tmp_path / "ws" / "some-project" / "src"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+    assert registry._find_workspace() == ((tmp_path / "ws").resolve(), True)
+
+
+def test_a_missing_workspace_is_reported_as_a_guess(monkeypatch, tmp_path):
+    # "found=False" is what makes the CLI print the ARSENAL_WORKSPACE hint
+    # instead of listing every tool as missing without saying why.
+    monkeypatch.delenv("ARSENAL_WORKSPACE", raising=False)
+    monkeypatch.setattr(registry, "__file__", str(tmp_path / "site" / "a" / "b" / "registry.py"))
+    monkeypatch.chdir(tmp_path)
+    _, found = registry._find_workspace()
+    assert found is False
+
+
+@needs_real_workspace
 def test_workspace_is_found_by_the_spec_file():
     from arsenal.registry import SPEC_FILE, WORKSPACE
 
     assert (WORKSPACE / SPEC_FILE).is_file(), (
         "workspace resolved to " + str(WORKSPACE) + ", which has no " + SPEC_FILE
     )
+
+
+# --- regressions -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv,expected",
+    [
+        (["-f", "json", "list"], "json"),
+        (["list", "-f", "json"], "json"),
+        (["-f", "json", "list", "-f", "csv"], "csv"),  # the subcommand wins
+        (["list"], None),
+    ],
+)
+def test_global_format_works_before_and_after_the_subcommand(argv, expected):
+    # Regression: the subparser's default of None overwrote a root-level
+    # `-f json`, so `arsenal -f json list` silently printed a table.
+    assert build_parser().parse_args(argv).format == expected
+
+
+def test_root_level_quiet_survives_the_subparser():
+    args = build_parser().parse_args(["-q", "doctor"])
+    assert args.quiet is True
+
+
+def test_manifest_never_leaks_argparse_internals():
+    assert "SUPPRESS" not in json.dumps(build_manifest())
+
+
+def _cache_doc(tools, prefer="source", workspace=None):
+    return {
+        "index_version": index.INDEX_VERSION,
+        "built_at": "x",
+        "built_from": {
+            "workspace": str(workspace or registry.WORKSPACE),
+            "prefer": prefer,
+            "tools": list(tools),
+        },
+        "tools": [],
+    }
+
+
+class TestIndexCache:
+    """The cache must be rebuilt when what it was built from changes."""
+
+    @pytest.fixture
+    def cache(self, monkeypatch, tmp_path):
+        path = tmp_path / "index.json"
+        monkeypatch.setattr(index, "cache_path", lambda: path)
+        builds = []
+
+        def fake_build(tools, *, timeout, prefer):
+            builds.append(prefer)
+            return _cache_doc([t.name for t in tools], prefer)
+
+        monkeypatch.setattr(index, "build", fake_build)
+        return path, builds
+
+    def test_a_matching_cache_is_reused(self, cache):
+        path, builds = cache
+        path.write_text(json.dumps(_cache_doc([t.name for t in TOOLS])), encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == []
+
+    def test_a_tool_added_to_the_registry_rebuilds_the_index(self, cache):
+        # Regression: the cache was trusted forever, so a newly registered
+        # tool never appeared in `arsenal search`.
+        path, builds = cache
+        older = [t.name for t in TOOLS][:-1]
+        path.write_text(json.dumps(_cache_doc(older)), encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == ["source"]
+
+    def test_a_different_prefer_mode_rebuilds_the_index(self, cache):
+        path, builds = cache
+        path.write_text(json.dumps(_cache_doc([t.name for t in TOOLS], "source")), encoding="utf-8")
+        index.load(prefer="installed")
+        assert builds == ["installed"]
+
+    def test_a_different_workspace_rebuilds_the_index(self, cache, tmp_path):
+        path, builds = cache
+        doc = _cache_doc([t.name for t in TOOLS], workspace=tmp_path / "elsewhere")
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == ["source"]
+
+    def test_a_corrupt_cache_is_rebuilt_not_raised(self, cache):
+        path, builds = cache
+        path.write_text("{not json", encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == ["source"]

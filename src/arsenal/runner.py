@@ -13,6 +13,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+from .process import UnsafeBatchArgument, command
 from .registry import Tool
 
 DEFAULT_TIMEOUT = 120
@@ -44,6 +45,8 @@ class Invocation:
     stdout: str
     stderr: str
     timed_out: bool = False
+    launcher_missing: bool = False
+    """The program at ``argv[0]`` could not be started at all (exit code 127)."""
 
     @property
     def exit_meaning(self) -> str:
@@ -129,6 +132,10 @@ _LAUNCHER_ERRORS = (
 
 
 def _launcher_failed(run: Invocation) -> bool:
+    # uv reports its own failures only as text, so those are recognised by
+    # their wording; a launcher that is not installed at all is a typed fact.
+    if run.launcher_missing:
+        return True
     return run.exit_code != 0 and any(sig in run.stderr for sig in _LAUNCHER_ERRORS)
 
 
@@ -147,7 +154,7 @@ def _run_once(
     run_env.setdefault("NO_COLOR", "1")
     try:
         proc = subprocess.run(
-            argv,
+            command(argv),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -155,13 +162,26 @@ def _run_once(
             timeout=timeout,
             env=run_env,
         )
+    except FileNotFoundError:
+        # A source checkout whose runtime (uv, go, node, dotnet) is not
+        # installed. Raising here used to crash the whole audit or search.
+        return Invocation(
+            tool=tool.name,
+            argv=argv,
+            exit_code=127,
+            stdout="",
+            stderr=f"{prefix[0]} is not installed or not on PATH",
+            launcher_missing=True,
+        )
+    except UnsafeBatchArgument as exc:
+        return Invocation(tool=tool.name, argv=argv, exit_code=2, stdout="", stderr=str(exc))
     except subprocess.TimeoutExpired as exc:
         return Invocation(
             tool=tool.name,
             argv=argv,
             exit_code=124,
-            stdout=exc.stdout or "",
-            stderr=exc.stderr or "",
+            stdout=_decode(exc.stdout),
+            stderr=_decode(exc.stderr),
             timed_out=True,
         )
     return Invocation(
@@ -171,3 +191,19 @@ def _run_once(
         stdout=proc.stdout,
         stderr=proc.stderr,
     )
+
+
+def _decode(captured: str | bytes | None) -> str:
+    """Text from the partial output carried by ``TimeoutExpired``.
+
+    ``text=True`` does not reach that path: on POSIX the exception holds the raw
+    bytes read so far, while on Windows it may already hold text. Passing the
+    bytes on made every caller that formats ``stdout``/``stderr`` crash with a
+    ``TypeError`` - a hung tool took down the whole audit instead of being
+    reported as hung.
+    """
+    if captured is None:
+        return ""
+    if isinstance(captured, bytes):
+        return captured.decode("utf-8", errors="replace")
+    return captured

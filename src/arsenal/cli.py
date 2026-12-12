@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Query, audit and drive every research CLI in this workspace.",
     )
     parser.add_argument("--version", action="version", version="arsenal " + __version__)
-    _add_global_flags(parser)
+    _add_global_flags(parser, root=True)
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
@@ -126,17 +126,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_global_flags(parser: argparse.ArgumentParser) -> None:
+def _add_global_flags(parser: argparse.ArgumentParser, *, root: bool = False) -> None:
     """Attach the spec's global flags.
 
     They are attached to the root *and* each subparser so both ``arsenal -f json
     list`` and ``arsenal list -f json`` work - agents write both, and failing on
     the wrong one is a pointless papercut.
+
+    Only the root carries real defaults. argparse lets a subparser write its
+    defaults over whatever the root already parsed, so a subparser default of
+    ``None`` used to erase ``arsenal -f json list`` back to a table. With
+    ``SUPPRESS`` a subparser sets the attribute only when the flag is given.
     """
-    parser.add_argument("-f", "--format", dest="format", choices=FORMATS, default=None)
-    parser.add_argument("-o", "--output", dest="output", metavar="FILE", default=None)
-    parser.add_argument("-q", "--quiet", dest="quiet", action="store_true", default=False)
-    parser.add_argument("--no-color", dest="no_color", action="store_true", default=False)
+    def default(value: Any) -> Any:
+        return value if root else argparse.SUPPRESS
+
+    parser.add_argument("-f", "--format", dest="format", choices=FORMATS, default=default(None))
+    parser.add_argument("-o", "--output", dest="output", metavar="FILE", default=default(None))
+    parser.add_argument("-q", "--quiet", dest="quiet", action="store_true", default=default(False))
+    parser.add_argument(
+        "--no-color", dest="no_color", action="store_true", default=default(False)
+    )
 
 
 def _merge(root: argparse.Namespace, key: str, default: Any) -> Any:
@@ -412,11 +422,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             "table",
             EXIT_USAGE,
         )
-    forwarded = [a for a in args.args if a != "--"]
+    # Only a leading `--` is the separator between arsenal's arguments and the
+    # tool's; any later `--` belongs to the tool and must reach it untouched.
+    forwarded = list(args.args)
+    if forwarded[:1] == ["--"]:
+        forwarded = forwarded[1:]
     try:
         run = invoke(tool, forwarded, timeout=600)
     except ToolUnavailable as exc:
         return render.fail("run", "not_found", str(exc), "", "table", EXIT_NOT_FOUND)
+    if run.launcher_missing:
+        hint = f"Install the {tool.runtime} toolchain, or install {tool.name} onto PATH."
+        return render.fail("run", "not_found", run.stderr, hint, "table", EXIT_NOT_FOUND)
     # Passthrough is verbatim in both directions: the tool's own exit code is
     # the arsenal's, so wrapping never hides a failure from a caller.
     sys.stdout.write(run.stdout)
@@ -465,8 +482,8 @@ def build_manifest() -> dict[str, Any]:
     }
     for action in parser._subparsers._group_actions if parser._subparsers else []:
         for name, sub in getattr(action, "choices", {}).items():
-            arguments = []
-            options = []
+            arguments: list[dict[str, Any]] = []
+            options: list[dict[str, Any]] = []
             for param in sub._actions:
                 if param.dest in ("help", "version"):
                     continue
@@ -474,7 +491,9 @@ def build_manifest() -> dict[str, Any]:
                     "name": param.dest if not param.option_strings else param.option_strings[-1],
                     "type": "flag" if param.nargs == 0 else "string",
                     "required": bool(param.required),
-                    "default": param.default,
+                    # A suppressed default means "not set here, inherited
+                    # from the root", which a manifest reader sees as no default.
+                    "default": None if param.default == argparse.SUPPRESS else param.default,
                     "help": param.help or "",
                 }
                 (options if param.option_strings else arguments).append(entry)
