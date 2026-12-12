@@ -19,8 +19,11 @@ import json
 import os
 import subprocess
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
+
+from .process import command
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -89,6 +92,11 @@ def _read_line(stream, timeout: float):
     return result[0] if result else None
 
 
+#: How much of a server's stderr to keep for the post-mortem. The tail is what
+#: explains a crash; the bound keeps a chatty server from growing memory.
+STDERR_KEEP = 64 * 1024
+
+
 class StdioSession:
     """One MCP server subprocess, spoken to over stdin/stdout."""
 
@@ -100,10 +108,29 @@ class StdioSession:
         # capturing it is what makes a crash explainable instead of silent.
         self._proc: subprocess.Popen | None = None
         self._id = 0
+        self._stderr_tail: deque[str] = deque()
+        self._stderr_size = 0
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
 
-    def __enter__(self) -> "StdioSession":
+    def _drain_stderr(self, stream: Any) -> None:
+        """Read stderr continuously, keeping only the last ``STDERR_KEEP`` chars.
+
+        stderr is the log channel the MCP spec gives servers, and a pipe holds
+        only ~64 KiB. Left unread, a server that logs more than that before
+        answering blocks on its next write and looks exactly like a server that
+        hangs - so the handshake reported a timeout for a healthy server.
+        """
+        for chunk in iter(lambda: stream.read(4096), ""):
+            with self._stderr_lock:
+                self._stderr_tail.append(chunk)
+                self._stderr_size += len(chunk)
+                while self._stderr_size > STDERR_KEEP and len(self._stderr_tail) > 1:
+                    self._stderr_size -= len(self._stderr_tail.popleft())
+
+    def __enter__(self) -> StdioSession:
         self._proc = subprocess.Popen(
-            self._argv,
+            command(self._argv),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -114,6 +141,10 @@ class StdioSession:
             cwd=self._cwd,
             env=self._env,
         )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self._proc.stderr,), daemon=True
+        )
+        self._stderr_thread.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -125,8 +156,11 @@ class StdioSession:
                 proc.stdin.close()
             proc.terminate()
             proc.wait(timeout=5)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
+            # A dead server's stdin raises BrokenPipeError on close; one that
+            # ignores SIGTERM overruns the wait. Either way, make sure it is gone.
             proc.kill()
+            proc.wait(timeout=5)
 
     def _send(self, payload: dict[str, Any]) -> None:
         assert self._proc and self._proc.stdin
@@ -167,10 +201,10 @@ class StdioSession:
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def postmortem(self, limit: int = 600, wait: float = 0) -> tuple[int | None, str]:
-        """If the process has exited, its status and what it said on stderr.
+        """If the process has exited, its status and the tail of its stderr.
 
-        Only safe to call once the process is known to be gone — reading a live
-        server's stderr blocks until it decides to write something.
+        The tail, not the head: a traceback names its cause on the last line,
+        and a long one cut from the front loses exactly that line.
         """
         proc = self._proc
         if proc is None:
@@ -184,13 +218,15 @@ class StdioSession:
         code = proc.poll()
         if code is None:
             return None, ""
-        text = ""
-        if proc.stderr is not None:
-            try:
-                text = proc.stderr.read() or ""
-            except Exception:
-                text = ""
-        return code, " ".join(text.split())[:limit]
+        # The process is gone, so its stderr reaches EOF and the drain thread
+        # finishes; wait briefly so the last lines - the cause - are included.
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2)
+        # A grandchild (a server started through a .cmd shim) can keep stderr
+        # open after the direct child exits, so the drain may still be running.
+        with self._stderr_lock:
+            text = "".join(self._stderr_tail)
+        return code, " ".join(text.split())[-limit:]
 
 
 def handshake(argv: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None,

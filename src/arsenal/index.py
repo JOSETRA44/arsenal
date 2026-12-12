@@ -1,25 +1,30 @@
 """Aggregate every tool's ``describe --json`` manifest into one searchable index.
 
-An agent facing a research question does not know which of seven CLIs answers
+An agent facing a research question does not know which of the registered CLIs answers
 it. The index turns "who can give me citation counts?" into a lookup instead of
-seven ``--help`` invocations, and it caches the answer so the lookup is free.
+one ``--help`` invocation per tool, and it caches the answer so the lookup is free.
 
-The cache is keyed on the tools' *versions*, so upgrading a tool invalidates
-only that tool's slice rather than the whole index.
+The cache is reused only while it still describes the same setup: the same
+registered tools, the same workspace and the same ``--prefer`` mode. Changing
+any of those rebuilds it. A tool that changes its own commands without any of
+that changing needs ``--refresh``, because finding out would mean asking every
+tool again - which is exactly the cost the cache exists to avoid.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
+from . import registry
 from .registry import TOOLS, Tool
 from .runner import ToolUnavailable, invoke
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 
 def cache_path() -> Path:
@@ -61,7 +66,7 @@ class Entry:
         }
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Entry":
+    def from_dict(cls, raw: dict[str, Any]) -> Entry:
         return cls(
             tool=raw["tool"],
             available=raw["available"],
@@ -75,41 +80,65 @@ class Entry:
 
 def probe(tool: Tool, *, timeout: int = 60, prefer: str = "source") -> Entry:
     """Ask one tool to describe itself."""
-    base = {
-        "tool": tool.name,
-        "summary": tool.summary,
-        "tags": tool.tags,
-        "auth": tool.auth,
-    }
+
+    def entry(
+        available: bool, *, manifest: dict[str, Any] | None = None, error: str | None = None
+    ) -> Entry:
+        return Entry(
+            tool=tool.name,
+            available=available,
+            summary=tool.summary,
+            tags=tool.tags,
+            auth=tool.auth,
+            manifest=manifest,
+            error=error,
+        )
+
     try:
         run = invoke(tool, ["describe", "--json"], timeout=timeout, prefer=prefer)
     except ToolUnavailable as exc:
-        return Entry(available=False, error=str(exc), **base)
+        return entry(False, error=str(exc))
+    if run.launcher_missing:
+        return entry(False, error=run.stderr)
+    if run.timed_out:
+        return entry(True, error=f"describe --json did not finish within {timeout}s")
     if run.exit_code != 0:
         detail = (run.stderr or run.stdout).strip()[:200]
-        return Entry(
-            available=True,
-            error="describe --json exited " + str(run.exit_code) + ": " + detail,
-            **base,
-        )
+        return entry(True, error="describe --json exited " + str(run.exit_code) + ": " + detail)
     payload = run.json()
     if payload is None:
-        return Entry(available=True, error="describe --json emitted non-JSON on stdout", **base)
+        return entry(True, error="describe --json emitted non-JSON on stdout")
     if isinstance(payload, dict) and "data" in payload and "ok" in payload:
         payload = payload["data"]
     if not isinstance(payload, dict):
-        return Entry(available=True, error="manifest is not a JSON object", **base)
-    return Entry(available=True, manifest=payload, **base)
+        return entry(True, error="manifest is not a JSON object")
+    return entry(True, manifest=payload)
+
+
+def fingerprint(tools: Iterable[Tool], prefer: str) -> dict[str, Any]:
+    """What a cached index was built from; any difference makes it stale.
+
+    Before this existed the cache was trusted forever: a tool appended to the
+    registry never showed up in ``arsenal search``, and an index probed with
+    ``--prefer source`` was served back for ``--prefer installed``.
+    """
+    return {
+        "workspace": str(registry.WORKSPACE),
+        "prefer": prefer,
+        "tools": [tool.name for tool in tools],
+    }
 
 
 def build(
     tools: Iterable[Tool] = TOOLS, *, timeout: int = 60, prefer: str = "source"
 ) -> dict[str, Any]:
     """Probe every tool and assemble the index document."""
+    tools = tuple(tools)
     entries = [probe(tool, timeout=timeout, prefer=prefer).to_dict() for tool in tools]
     return {
         "index_version": INDEX_VERSION,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "built_from": fingerprint(tools, prefer),
         "tools": entries,
     }
 
@@ -122,9 +151,13 @@ def load(*, refresh: bool = False, timeout: int = 60, prefer: str = "source") ->
             cached = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             cached = None
-        if isinstance(cached, dict) and cached.get("index_version") == INDEX_VERSION:
+        if (
+            isinstance(cached, dict)
+            and cached.get("index_version") == INDEX_VERSION
+            and cached.get("built_from") == fingerprint(TOOLS, prefer)
+        ):
             return cached
-    document = build(timeout=timeout, prefer=prefer)
+    document = build(TOOLS, timeout=timeout, prefer=prefer)
     save(document)
     return document
 

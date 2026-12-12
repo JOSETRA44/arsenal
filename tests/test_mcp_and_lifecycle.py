@@ -15,7 +15,7 @@ import textwrap
 import pytest
 
 from arsenal import lifecycle
-from arsenal.mcp import Handshake, ServerGone, handshake
+from arsenal.mcp import Handshake, handshake
 
 
 def write_server(tmp_path, body: str):
@@ -153,6 +153,34 @@ class TestHandshake:
         result = handshake(argv, timeout=20)
         assert not result.ok
         assert "boom" in (result.error or "")
+
+
+    def test_a_server_that_logs_heavily_to_stderr_is_still_reached(self, tmp_path):
+        # Regression: stderr is the MCP log channel, but nothing read it while
+        # the handshake ran. A server that logged more than a pipe holds
+        # (~64 KiB) blocked on write and was reported as hung.
+        noisy_start = textwrap.dedent('''
+            import sys
+            sys.stderr.write("log line\\n" * 30000)
+            sys.stderr.flush()
+        ''')
+        argv = write_server(tmp_path, noisy_start + textwrap.dedent(GOOD_SERVER))
+        result = handshake(argv, timeout=10)
+        assert result.ok, result.error
+        assert result.tool_names == ["alpha", "beta"]
+
+    def test_a_crash_report_keeps_the_last_line_of_a_long_traceback(self, tmp_path):
+        # The cause of a crash is the last line of its stderr, so that is the
+        # part a bounded report must keep.
+        argv = write_server(tmp_path, '''
+            import sys
+            sys.stderr.write("noise " * 5000)
+            sys.stderr.write("\\nRuntimeError: the real cause\\n")
+            raise SystemExit(1)
+        ''')
+        result = handshake(argv, timeout=20)
+        assert result.exit_code == 1
+        assert "the real cause" in result.stderr
 
 
 class TestHandshakeShape:

@@ -1,0 +1,132 @@
+# Runs on every push and pull request. Everything here is hermetic: the real
+# research tools live in other repositories and call real APIs, so no job
+# touches them. The end-to-end checks drive `arsenal` against the fake tool in
+# tests/fixtures instead, through the same subprocess and MCP stdio paths.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.14"
+  TWINE_VERSION: "7.0.0"
+
+jobs:
+  lint:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Ruff
+        run: uv run --locked ruff check --output-format github .
+      - name: Mypy
+        run: uv run --locked mypy
+
+  test:
+    name: Tests (Python ${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          # The code carries Windows-specific handling (console encoding,
+          # .cmd shims, locked console scripts) and the author works on
+          # Windows; macOS is a documented install target for uv tools.
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Run the test suite
+        run: uv run --locked pytest -q -rs
+
+  package:
+    name: Built package works for a real user (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+      - name: Build sdist and wheel (wheel is built from the sdist)
+        shell: bash
+        run: uv build
+      - name: Check the package metadata renders
+        shell: bash
+        run: uvx "twine==${TWINE_VERSION}" check --strict dist/*
+      - name: Install the wheel into a clean virtualenv
+        shell: bash
+        run: |
+          # Nothing but the wheel: proves the zero-runtime-dependency promise
+          # and that the console script is wired up.
+          uv venv "$RUNNER_TEMP/smoke" --python 3.12 --no-project
+          uv pip install --python "$RUNNER_TEMP/smoke" dist/*.whl
+      - name: Smoke test the installed CLI against the fixture tool
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then py="$RUNNER_TEMP/smoke/Scripts/python.exe"; else py="$RUNNER_TEMP/smoke/bin/python"; fi
+          "$py" -I "$GITHUB_WORKSPACE/scripts/smoke_installed.py"
+
+  docs:
+    name: Docs site type-checks and builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Type check
+        run: npm run typecheck
+      - name: Static export build
+        # Builds from the committed content/servers.generated.ts; regenerating
+        # it needs every real tool, which only a maintainer's workspace has.
+        run: npm run build

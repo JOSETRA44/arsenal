@@ -27,3 +27,7 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Output of `arsenal doctor -f json -o audit.json`: a snapshot of one machine
+# (its local paths, installed tools and keys present) at one moment, not source.
+audit.json
