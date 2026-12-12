@@ -1,9 +1,9 @@
 """Install every server, and run every server's tests, from one place.
 
 Eight projects across four ecosystems (uv, npm, Go, .NET) means eight
-different install incantations and eight different test runners. Remembering which is which is
-exactly the friction that stops someone verifying their setup, so this reduces
-all of it to ``arsenal install`` and ``arsenal test``.
+different install incantations and eight different test runners. Remembering
+which is which is exactly the friction that stops someone verifying their
+setup, so this reduces all of it to ``arsenal install`` and ``arsenal test``.
 
 Both report per-project rather than aborting on the first failure: when six
 work and one does not, that is far more useful than a single stack trace.
@@ -14,9 +14,10 @@ from __future__ import annotations
 import shutil
 import subprocess
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Callable, Iterable
 
+from .process import command
 from .registry import TOOLS, Tool
 
 
@@ -76,7 +77,7 @@ def _run(tool: Tool, step: str, argv: list[str], timeout: int) -> StepResult:
     argv = resolve(argv)
     try:
         proc = subprocess.run(
-            argv,
+            command(argv),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -116,7 +117,7 @@ def _explain(stdout: str, stderr: str) -> str:
 
 def _summarise(stdout: str) -> str:
     """A one-line pass/fail summary from a test runner's output."""
-    for line in reversed([l.strip() for l in stdout.splitlines() if l.strip()]):
+    for line in reversed([text.strip() for text in stdout.splitlines() if text.strip()]):
         lowered = line.lower()
         if any(word in lowered for word in ("passed", "failed", "superado", "tests ")):
             return line[:120]
@@ -200,7 +201,7 @@ def test_all(
         argv = resolve(tool.test_command())
         try:
             proc = subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8",
+                command(argv), capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=timeout,
             )
         except FileNotFoundError:

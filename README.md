@@ -1,16 +1,39 @@
-# arsenal
+# arsenal: run and audit research MCP servers from one command line
 
-One entry point across every research CLI in this workspace — discover them,
-search them, run them, and **grade them against `ARSENAL-SPEC.md`**, the shared
-contract every tool here follows (output envelope, formats, exit codes, disk
-cache, `describe --json` manifest).
+[![CI](https://github.com/JOSETRA44/arsenal/actions/workflows/ci.yml/badge.svg)](https://github.com/JOSETRA44/arsenal/actions/workflows/ci.yml)
 
-Eight tools currently answer research questions here: `openalex`, `scopus`,
-`bcrp`, `inei`, `mef`, `undata`, `consultdn`, `iadetector`. An agent handed a
-question does not know which one answers it, and a maintainer changing one does
-not know whether it still honours the contract. This closes both gaps.
+`arsenal` is a small Python command-line tool for a folder of research tools
+that are each both a CLI and an MCP (Model Context Protocol) server. From one
+place it lets you see which tools are installed, find the command that answers
+a question, run any of them, install and test all of them, and audit each one:
+does its CLI follow the shared output contract, and does its MCP server
+actually complete the handshake an MCP client performs?
 
-Zero runtime dependencies, on purpose: the arsenal has to run from a bare
+Made by **José Gabriel Huanaco Muñoz** ([@JOSETRA44](https://github.com/JOSETRA44)).
+
+*En español:* `arsenal` es una CLI en Python para descubrir, buscar, ejecutar y
+auditar desde un solo comando los servidores MCP de investigación de un
+workspace (datos académicos, del BCRP, del INEI, de la ONU y más).
+
+It currently knows eight tools, registered in
+[`src/arsenal/registry.py`](src/arsenal/registry.py):
+
+| Tool | What it answers | Runtime |
+|---|---|---|
+| `openalex` | scholarly works, authors and institutions (OpenAlex) | Python |
+| `scopus` | Elsevier Scopus papers, abstracts, h-index, citations | Python |
+| `bcrp` | Peru central bank time series: exchange rate, inflation, GDP | Python |
+| `inei` | Peru national statistics: census, indicators, geography | Python |
+| `mef` | Peru Ministry of Economy: budget execution and investment | Go |
+| `undata` | UN Statistics (SDMX) indicators across countries | Python |
+| `consultdn` | Peru identity and company lookups: DNI, RUC | Node |
+| `iadetector` | local detection of AI-generated text | .NET |
+
+An agent handed a question does not know which of them answers it, and someone
+changing one of them does not know whether it still honours the shared
+contract. `arsenal` closes both gaps.
+
+It has zero runtime dependencies, on purpose: it has to run from a bare
 checkout in order to audit tools that are not installed yet.
 
 > **Where the spec lives.** `ARSENAL-SPEC.md` sits in the workspace root, next
@@ -22,21 +45,50 @@ checkout in order to audit tools that are not installed yet.
 
 ## Install
 
+Requires Python 3.11 or newer.
+
 ```bash
 uv tool install git+https://github.com/JOSETRA44/arsenal.git
 ```
 
-Or run it straight from the checkout:
+Or run it straight from a clone, with nothing installed:
 
 ```bash
+git clone https://github.com/JOSETRA44/arsenal.git
+cd arsenal
 PYTHONPATH=src python -m arsenal list
 ```
 
-Requirements: Python 3.11+. Each tool additionally needs its own runtime to run
-from source — `uv` for the Python tools, `node`/`npm` for `consultdn`, `go` for
-`mef`, `dotnet` for `iadetector`. A missing runtime only affects the tools that
-need it: they are reported as unavailable, with the fix, and everything else
-keeps working.
+### Point it at your workspace
+
+`arsenal` expects the tools to sit side by side in one workspace folder, next
+to a file named `ARSENAL-SPEC.md` (the shared contract the audit grades
+against; it lives in the workspace, not in this repository):
+
+```
+MCPs/
+├── ARSENAL-SPEC.md
+├── arsenal/
+├── openalex-mcp/
+├── BCRP-mcp/
+└── ...
+```
+
+It finds that folder by looking for `ARSENAL-SPEC.md` above the package and
+above the current directory. Once installed as a tool it lives elsewhere, so
+either run it from inside the workspace or say where it is:
+
+```bash
+export ARSENAL_WORKSPACE=/path/to/MCPs
+```
+
+Without a workspace every tool shows as `missing` (unless it is installed on
+PATH) and `arsenal` prints a note saying how to fix it.
+
+Each tool also needs its own runtime to run from source: `uv` for the Python
+tools, `node`/`npm` for `consultdn`, `go` for `mef`, `dotnet` for `iadetector`.
+A missing runtime only affects the tools that need it: they are reported as
+unavailable, with the fix, and everything else keeps working.
 
 Global flags (`-f/--format`, `-o/--output`, `-q/--quiet`, `--no-color`) work
 before or after the subcommand: `arsenal -f json list` and `arsenal list -f json`
@@ -81,13 +133,15 @@ Matching is a case-insensitive substring match, so `"exchange rate"` must appear
 as written somewhere in a tool's tags or summary, or in a command's name,
 summary or row fields.
 
-The index is cached in `~/.cache/research-arsenal/index.json`. The cache
-remembers which workspace and which `--prefer` it was built for and is rebuilt
-when either changes. Tools added to the registry since the last build, and tools
-that were unavailable then but can run now, are probed on the next search
-without a full rebuild. What it cannot notice is a tool whose manifest changed
-(a new command, a renamed field), because checking would mean running every
-tool. Run `arsenal index --refresh` after changing a tool's CLI.
+`arsenal index` shows the aggregated manifest itself, and `arsenal index
+--refresh` rebuilds it. The index is cached in
+`~/.cache/research-arsenal/index.json`. The cache remembers which workspace and
+which `--prefer` it was built for and is rebuilt when either changes. Tools
+added to the registry since the last build, and tools that were unavailable
+then but can run now, are probed on the next search without a full rebuild;
+tools removed from the registry drop out. What it cannot notice is a tool whose
+manifest changed (a new command, a renamed field), because checking would mean
+running every tool. Run `arsenal index --refresh` after changing a tool's CLI.
 
 ### `arsenal doctor` — is the arsenal actually consistent?
 
@@ -164,8 +218,9 @@ command opts out with `"network": false` in the manifest; commands such as
 
 ### `arsenal install` / `arsenal test` / `arsenal verify` — the whole set at once
 
-Eight projects across four ecosystems means eight install incantations and
-eight test runners. These collapse that into one command each:
+Eight projects across four ecosystems (Python, Node, .NET, Go) means eight
+install incantations and eight test runners. These collapse that into one
+command each:
 
 ```bash
 arsenal install                  # every CLI and MCP server onto PATH
@@ -223,7 +278,11 @@ arsenal run bcrp series PN01288PM --years 2015:2025 -f csv -o pbi.csv
 ```
 
 Verbatim in both directions: stdout, stderr and the tool's own exit code pass
-straight through, so wrapping never hides a failure.
+straight through, so wrapping never hides a failure. Only a leading `--` is
+consumed as a separator; anything after it reaches the tool unchanged. On
+Windows, a tool installed as a `.cmd`/`.bat` shim (as `npm install -g` does) is
+run through `cmd.exe` with every argument escaped for it, so characters such as
+`|`, `&` or `%` arrive as text instead of being run as shell syntax.
 
 ### `arsenal describe --json` — the arsenal's own manifest
 
@@ -254,19 +313,33 @@ catches a typo in the path. That test is skipped where there is no workspace,
 for example in CI. Confirm with `arsenal doctor <name> --live`. The next
 `arsenal search` picks the new tool up without `--refresh`.
 
-## Tests
+## Development
 
 ```bash
-uv run --no-project --with pytest python -m pytest -q
+uv sync                 # locked dev environment: pytest, ruff, mypy
+uv run pytest -q        # the whole suite
+uv run ruff check .
+uv run mypy
 ```
 
-The suite is hermetic. It never invokes a real research tool and does not
-depend on the workspace around the checkout, so it passes from a bare clone.
-Rendering, envelope shape, manifest grading, example parsing, index search and
-caching are tested against fixtures. The end-to-end tests (`doctor --cmd`, the
-MCP handshake, the install/test runners) start real subprocesses: the fixture
-CLI and MCP server in `tests/fixtures/`, or throwaway scripts.
+The suite is hermetic: it never calls a real tool or the network, and it does
+not depend on the workspace around the checkout, so it passes from a bare
+clone. Rendering, manifest grading, example parsing, index search and caching
+are tested as units; `tests/test_cli_e2e.py` and `tests/test_doctor_cmd.py`
+then drive the real entry point against `tests/fixtures/fake_tool.py`, a
+stand-in tool that follows the contract and speaks MCP over stdio, and
+`tests/test_regressions.py` holds one test per fixed defect. Two checks need the
+real workspace (that every registered project directory exists, and that the
+spec file is found) and are skipped elsewhere, with the reason shown by
+`pytest -rs`.
 
-CI (`.github/workflows/ci.yml`) runs the suite on Ubuntu and Windows with
-Python 3.11 and 3.13, then smoke-tests the CLI from the checkout, including a
-full `doctor --cmd ... --mcp` audit of the fixture tool.
+CI (`.github/workflows/ci.yml`) runs on every push and pull request: ruff and
+mypy; the suite on Python 3.11 to 3.14 on Linux plus Windows and macOS; a build
+of the sdist and wheel that installs the wheel alone into a clean virtualenv and
+smoke-tests the installed `arsenal` (`scripts/smoke_installed.py`), including a
+`doctor --cmd ... --live --mcp` audit of the fixture tool and the arsenal's
+audit of itself; and a type check and static build of the docs site in `docs/`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

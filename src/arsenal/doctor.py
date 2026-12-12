@@ -114,6 +114,17 @@ def audit(
         report.add("available", "fail", str(exc), hint=tool.install_hint())
         return report
 
+    if help_run.launcher_missing:
+        report.add(
+            "available",
+            "fail",
+            help_run.stderr,
+            # An ad-hoc --cmd has no toolchain to install: point at the command.
+            hint=tool.install_hint()
+            if tool.command
+            else f"Install the {tool.runtime} toolchain, or install {tool.name} onto PATH.",
+        )
+        return report
     report.add("available", "pass", " ".join(help_run.argv[:-1]))
     _check_help(report, help_run)
     manifest = _check_describe(report, tool, timeout, prefer)
@@ -206,6 +217,14 @@ def _check_mcp(report: Report, tool: Tool, timeout: int, prefer: str) -> None:
 
 
 def _check_help(report: Report, run: Invocation) -> None:
+    if run.timed_out:
+        report.add(
+            "help",
+            "fail",
+            "`--help` did not finish before the timeout",
+            hint="`--help` must return promptly; check for a blocking import or prompt.",
+        )
+        return
     if run.exit_code != 0:
         report.add(
             "help",
@@ -221,6 +240,14 @@ def _check_describe(
     report: Report, tool: Tool, timeout: int, prefer: str = "installed"
 ) -> dict[str, Any] | None:
     run = invoke(tool, ["describe", "--json"], timeout=timeout, prefer=prefer)
+    if run.timed_out:
+        report.add(
+            "describe",
+            "fail",
+            f"`describe --json` did not finish within {timeout}s",
+            hint="The manifest is static; producing it should never block.",
+        )
+        return None
     if run.exit_code != 0:
         detail = (run.stderr or run.stdout).strip()[:200]
         report.add(
@@ -434,15 +461,16 @@ def _check_live(
     again = invoke(tool, [*args, "--format", "json"], timeout=timeout, prefer=prefer)
     again_payload = again.json()
     if not isinstance(again_payload, dict):
-        # Previously this case produced no finding at all, so a tool whose
-        # second call crashed looked identical to one never asked.
+        # The first call produced an envelope and the identical second one did
+        # not - the classic broken cache *read* path. Saying nothing here used
+        # to leave the tool graded compliant with one check quietly missing.
         detail = (again.stderr or again.stdout).strip()[:160]
         report.add(
             "live.cache",
             "fail",
             "second identical call produced no JSON envelope (exit "
             + str(again.exit_code) + ": " + detail + ")",
-            hint="Spec section 3: a cached answer must still be a complete envelope.",
+            hint="Spec sections 1 and 3: a cache hit must return the same envelope.",
         )
     elif again_payload.get("cached") is True:
         report.add("live.cache", "pass", "second identical call reports cached=true")
@@ -509,14 +537,26 @@ def _example_args(example: str, script: str, alias: str = "") -> list[str] | Non
     """Strip the program name off a documented example, keeping its arguments.
 
     Examples are written the way a human would type them, so they may be piped
-    or redirected; everything from the first shell metacharacter on is dropped
+    or redirected; everything from the first shell operator on is dropped
     because the runner executes argv directly rather than through a shell.
+
+    The operator has to be found by a shell-aware tokenizer, not by searching
+    the raw string: OpenAlex-style filters such as ``'type:article|review'``
+    carry a ``|`` *inside quotes*, and cutting there used to leave an unclosed
+    quote, so the example was rejected and the live check silently skipped.
     """
-    for meta in ("|", ">", "&&", ";"):
-        if meta in example:
-            example = example.split(meta, 1)[0]
+    lexer = shlex.shlex(example, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    parts: list[str] = []
     try:
-        parts = shlex.split(example)
+        for token in lexer:
+            # An unquoted operator comes back as a token made only of
+            # punctuation characters; quoted text keeps its other characters.
+            # (A quoted argument consisting solely of such characters is the
+            # one case this cannot tell apart, and no real example has one.)
+            if token and all(ch in lexer.punctuation_chars for ch in token):
+                break
+            parts.append(token)
     except ValueError:
         return None
     if not parts:

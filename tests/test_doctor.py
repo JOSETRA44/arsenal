@@ -100,6 +100,15 @@ def test_score_excludes_skips():
         ("openalex list | jq .rows", ["list"]),
         ("openalex export -o out.csv", ["export"]),
         ("/usr/local/bin/openalex get-work W123", ["get-work", "W123"]),
+        # Regression: an operator *inside quotes* used to cut the example in
+        # half, leave an unclosed quote, and skip the live check silently.
+        (
+            "openalex search-works x --filter 'type:article|review' -f csv",
+            ["search-works", "x", "--filter", "type:article|review"],
+        ),
+        ("openalex search-works 'R&&D; policy' ; echo done", ["search-works", "R&&D; policy"]),
+        ("openalex list>out.txt", ["list"]),
+        ("openalex list && echo ok", ["list"]),
     ],
 )
 def test_example_args_strips_program_shell_and_pinned_format(example, expected):
@@ -154,3 +163,63 @@ def test_network_false_opts_a_command_out_even_with_an_unknown_name():
 def test_a_local_example_is_still_used_when_it_is_the_only_one():
     manifest = {"commands": [{"name": "cache", "summary": "s", "examples": ["t cache stats"]}]}
     assert doctor._first_example(manifest) == "t cache stats"
+
+
+def test_an_unbalanced_quote_is_rejected_not_raised():
+    assert doctor._example_args("openalex search 'oops", "openalex") is None
+
+
+# --- the live tier, driven by canned invocations -----------------------------
+
+
+def _envelope(cached: bool) -> str:
+    import json
+
+    return json.dumps({
+        "ok": True, "command": "search-works", "source": "openalex",
+        "fetched_at": "2026-01-01T00:00:00Z", "cached": cached, "count": 1,
+        "data": {}, "rows": [{"id": "W1"}],
+    })
+
+
+def _live_report(monkeypatch, outputs):
+    from arsenal.registry import BY_NAME
+    from arsenal.runner import Invocation
+
+    calls = iter(outputs)
+
+    def fake_invoke(tool, args, **_kw):
+        stdout, code = next(calls)
+        return Invocation(tool=tool.name, argv=args, exit_code=code, stdout=stdout, stderr="boom")
+
+    monkeypatch.setattr(doctor, "invoke", fake_invoke)
+    report = Report(tool="openalex")
+    doctor._check_live(report, BY_NAME["openalex"], GOOD_MANIFEST, 10)
+    return report
+
+
+def test_a_cache_hit_on_the_second_call_passes(monkeypatch):
+    report = _live_report(monkeypatch, [(_envelope(False), 0), (_envelope(True), 0)])
+    assert statuses(report)["live.cache"] == "pass"
+    assert report.compliant
+
+
+def test_a_second_call_that_breaks_is_a_failure_not_silence(monkeypatch):
+    # Regression: a broken cache-read path (first call fine, identical second
+    # call crashes) produced no finding at all, so the tool stayed compliant.
+    report = _live_report(monkeypatch, [(_envelope(False), 0), ("Traceback ...", 1)])
+    assert statuses(report)["live.cache"] == "fail"
+    assert not report.compliant
+
+
+def test_a_timed_out_describe_is_reported_as_a_timeout(monkeypatch):
+    from arsenal.registry import BY_NAME
+    from arsenal.runner import Invocation
+
+    monkeypatch.setattr(
+        doctor, "invoke",
+        lambda tool, args, **_kw: Invocation(tool.name, args, 124, "partial", "", timed_out=True),
+    )
+    report = Report(tool="openalex")
+    assert doctor._check_describe(report, BY_NAME["openalex"], 7) is None
+    assert "did not finish within 7s" in report.failed[0].detail

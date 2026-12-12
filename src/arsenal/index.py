@@ -5,22 +5,24 @@ CLIs answers it. The index turns "who can give me citation counts?" into a
 lookup instead of one ``--help`` per tool, and it caches the answer so the
 lookup is free.
 
-The cache records which workspace and which ``--prefer`` it was built for; a
-cache built for anything else is rebuilt rather than silently reused. Within a
-matching cache, only the tools that need it are probed again: tools added to
-the registry since the last build, and tools that were unavailable then but can
-run now. A tool whose *manifest* changed (a new command, a renamed field) is
-not detected - asking would mean running every tool, which is exactly the cost
-the cache exists to avoid - so ``--refresh`` remains the way to pick that up.
+The cache records what it was built from: the workspace, the ``--prefer`` mode
+and the registered tools. A cache built for another workspace or ``--prefer`` is
+rebuilt rather than silently reused. Within a matching cache only the tools
+that need it are probed again - tools added to the registry since the last
+build, and tools that were unavailable then but can run now - and tools
+removed from the registry drop out. A tool that changes its own commands
+without any of that changing needs ``--refresh``, because finding out would mean
+asking every tool again - which is exactly the cost the cache exists to avoid.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from . import registry
 from .registry import TOOLS, Tool
@@ -68,7 +70,7 @@ class Entry:
         }
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Entry":
+    def from_dict(cls, raw: dict[str, Any]) -> Entry:
         return cls(
             tool=raw["tool"],
             available=raw["available"],
@@ -82,44 +84,65 @@ class Entry:
 
 def probe(tool: Tool, *, timeout: int = 60, prefer: str = "source") -> Entry:
     """Ask one tool to describe itself."""
-    base = {
-        "tool": tool.name,
-        "summary": tool.summary,
-        "tags": tool.tags,
-        "auth": tool.auth,
-    }
+
+    def entry(
+        available: bool, *, manifest: dict[str, Any] | None = None, error: str | None = None
+    ) -> Entry:
+        return Entry(
+            tool=tool.name,
+            available=available,
+            summary=tool.summary,
+            tags=tool.tags,
+            auth=tool.auth,
+            manifest=manifest,
+            error=error,
+        )
+
     try:
         run = invoke(tool, ["describe", "--json"], timeout=timeout, prefer=prefer)
     except ToolUnavailable as exc:
-        return Entry(available=False, error=str(exc), **base)
+        return entry(False, error=str(exc))
+    if run.launcher_missing:
+        return entry(False, error=run.stderr)
+    if run.timed_out:
+        return entry(True, error=f"describe --json did not finish within {timeout}s")
     if run.exit_code != 0:
         detail = (run.stderr or run.stdout).strip()[:200]
-        return Entry(
-            available=True,
-            error="describe --json exited " + str(run.exit_code) + ": " + detail,
-            **base,
-        )
+        return entry(True, error="describe --json exited " + str(run.exit_code) + ": " + detail)
     payload = run.json()
     if payload is None:
-        return Entry(available=True, error="describe --json emitted non-JSON on stdout", **base)
+        return entry(True, error="describe --json emitted non-JSON on stdout")
     if isinstance(payload, dict) and "data" in payload and "ok" in payload:
         payload = payload["data"]
     if not isinstance(payload, dict):
-        return Entry(available=True, error="manifest is not a JSON object", **base)
-    return Entry(available=True, manifest=payload, **base)
+        return entry(True, error="manifest is not a JSON object")
+    return entry(True, manifest=payload)
+
+
+def fingerprint(tools: Iterable[Tool], prefer: str) -> dict[str, Any]:
+    """What a cached index was built from, so :func:`load` can tell it is stale.
+
+    Before this existed the cache was trusted forever: a tool appended to the
+    registry never showed up in ``arsenal search``, and an index probed with
+    ``--prefer source`` was served back for ``--prefer installed``.
+    """
+    return {
+        "workspace": str(registry.WORKSPACE),
+        "prefer": prefer,
+        "tools": [tool.name for tool in tools],
+    }
 
 
 def build(
     tools: Iterable[Tool] | None = None, *, timeout: int = 60, prefer: str = "source"
 ) -> dict[str, Any]:
     """Probe every tool and assemble the index document."""
-    tools = TOOLS if tools is None else tools
+    tools = tuple(TOOLS if tools is None else tools)
     entries = [probe(tool, timeout=timeout, prefer=prefer).to_dict() for tool in tools]
     return {
         "index_version": INDEX_VERSION,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "workspace": str(registry.WORKSPACE),
-        "prefer": prefer,
+        "built_from": fingerprint(tools, prefer),
         "tools": entries,
     }
 
@@ -162,17 +185,29 @@ def load(
         merged.append(raw)
     if not changed:
         return cached
-    document = {**cached, "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tools": merged}
+    document = {
+        **cached,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "built_from": fingerprint(tools, prefer),
+        "tools": merged,
+    }
     save(document)
     return document
 
 
 def _reusable(cached: Any, prefer: str) -> bool:
+    """Whether ``cached`` was built for this workspace and ``--prefer`` mode.
+
+    Differences in the tool list do not disqualify it: :func:`load` probes only
+    the newcomers and drops the tools that left.
+    """
+    if not isinstance(cached, dict) or cached.get("index_version") != INDEX_VERSION:
+        return False
+    built_from = cached.get("built_from")
     return (
-        isinstance(cached, dict)
-        and cached.get("index_version") == INDEX_VERSION
-        and cached.get("workspace") == str(registry.WORKSPACE)
-        and cached.get("prefer") == prefer
+        isinstance(built_from, dict)
+        and built_from.get("workspace") == str(registry.WORKSPACE)
+        and built_from.get("prefer") == prefer
     )
 
 

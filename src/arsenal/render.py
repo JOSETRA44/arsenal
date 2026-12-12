@@ -13,8 +13,9 @@ import json
 import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 FORMATS = ("table", "json", "jsonl", "csv", "md")
 

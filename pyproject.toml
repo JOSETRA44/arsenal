@@ -9,26 +9,72 @@ description = "One entry point across the research MCP CLIs in this workspace: d
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-keywords = ["mcp", "cli", "research", "orchestration", "conformance"]
+authors = [{ name = "José Gabriel Huanaco Muñoz" }]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "cli",
+    "research",
+    "orchestration",
+    "conformance",
+    "audit",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Environment :: Console",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Testing",
 ]
 # Deliberately zero runtime dependencies: the arsenal must be runnable from a
 # bare checkout to audit tools that are themselves not installed yet.
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/JOSETRA44/arsenal"
+Source = "https://github.com/JOSETRA44/arsenal"
+Issues = "https://github.com/JOSETRA44/arsenal/issues"
+
 [project.scripts]
 arsenal = "arsenal.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.0.0"]
+dev = [
+    "mypy>=1.18",
+    "pytest>=8.0.0",
+    "ruff>=0.14",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arsenal"]
 
+# The sdist carries what is needed to build and test the package - not the
+# docs website (it has its own Node toolchain) or local run artefacts.
+[tool.hatch.build.targets.sdist]
+include = ["/src/arsenal", "/tests", "/scripts", "/README.md", "/LICENSE", "/pyproject.toml", "/uv.lock"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# An explicit rule set, so a ruff upgrade cannot silently change what CI
+# enforces. Formatting (line length) is left to review, not to the linter.
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "B", "UP", "BLE"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+warn_unused_ignores = true
+warn_redundant_casts = true

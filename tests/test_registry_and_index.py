@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import sys
 
 import pytest
 
 from arsenal import index, registry
 from arsenal.cli import build_manifest, build_parser
-from arsenal.registry import BY_NAME, TOOLS, WORKSPACE_FOUND, Tool
+from arsenal.registry import BY_NAME, TOOLS, Tool
 from arsenal.runner import Invocation
 
 
@@ -19,14 +18,17 @@ def test_every_tool_name_is_unique_and_indexed():
     assert set(BY_NAME) == set(names)
 
 
-@pytest.mark.skipif(
-    not WORKSPACE_FOUND,
-    reason="no ARSENAL-SPEC.md workspace around this checkout (e.g. CI): nothing to compare against",
+needs_real_workspace = pytest.mark.skipif(
+    not registry.WORKSPACE_FOUND,
+    reason="no ARSENAL-SPEC.md workspace around this checkout: the sibling tool "
+    "repositories are not here (e.g. in CI), so there is nothing to compare against",
 )
+
+
+@needs_real_workspace
 def test_registry_points_at_directories_that_exist():
     # A typo in project_dir would silently downgrade a tool to "missing". This
-    # can only be checked inside the real workspace, so it is skipped elsewhere
-    # rather than failing every fresh clone.
+    # can only be judged against the real workspace on a maintainer's machine.
     missing = [t.name for t in TOOLS if not t.path.is_dir()]
     assert missing == [], "registry references non-existent directories: " + str(missing)
 
@@ -216,3 +218,117 @@ def test_workspace_reports_a_guess_when_no_spec_exists(tmp_path):
     here.parent.mkdir(parents=True)
     _, ok = registry._find_workspace(here=here, cwd=tmp_path, env={})
     assert not ok
+
+
+@needs_real_workspace
+def test_the_real_workspace_holds_the_spec_file():
+    from arsenal.registry import SPEC_FILE, WORKSPACE
+
+    assert (WORKSPACE / SPEC_FILE).is_file(), (
+        "workspace resolved to " + str(WORKSPACE) + ", which has no " + SPEC_FILE
+    )
+
+
+# --- regressions -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv,expected",
+    [
+        (["-f", "json", "list"], "json"),
+        (["list", "-f", "json"], "json"),
+        (["-f", "json", "list", "-f", "csv"], "csv"),  # the subcommand wins
+        (["list"], None),
+    ],
+)
+def test_global_format_works_before_and_after_the_subcommand(argv, expected):
+    # Regression: the subparser's default of None overwrote a root-level
+    # `-f json`, so `arsenal -f json list` silently printed a table.
+    assert build_parser().parse_args(argv).format == expected
+
+
+def test_root_level_quiet_survives_the_subparser():
+    args = build_parser().parse_args(["-q", "doctor"])
+    assert args.quiet is True
+
+
+def test_manifest_never_leaks_argparse_internals():
+    assert "SUPPRESS" not in json.dumps(build_manifest())
+
+
+def _cache_doc(tools, prefer="source", workspace=None):
+    return {
+        "index_version": index.INDEX_VERSION,
+        "built_at": "x",
+        "built_from": {
+            "workspace": str(workspace or registry.WORKSPACE),
+            "prefer": prefer,
+            "tools": list(tools),
+        },
+        "tools": [],
+    }
+
+
+class TestIndexCache:
+    """The cache must be rebuilt when what it was built from changes."""
+
+    @pytest.fixture
+    def cache(self, monkeypatch, tmp_path):
+        path = tmp_path / "index.json"
+        monkeypatch.setattr(index, "cache_path", lambda: path)
+        builds = []
+
+        def fake_build(tools, *, timeout, prefer):
+            builds.append(prefer)
+            return _cache_doc([t.name for t in tools], prefer)
+
+        monkeypatch.setattr(index, "build", fake_build)
+        probes = []
+
+        def fake_probe(tool, *, timeout, prefer):
+            probes.append(tool.name)
+            return index.Entry(tool=tool.name, available=False, summary="", tags=(), auth="none")
+
+        monkeypatch.setattr(index, "probe", fake_probe)
+        self.probes = probes
+        return path, builds
+
+    def test_a_matching_cache_is_reused(self, cache):
+        path, builds = cache
+        path.write_text(json.dumps(_cache_doc([t.name for t in TOOLS])), encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == []
+
+    def test_a_tool_added_to_the_registry_is_probed_without_a_rebuild(self, cache):
+        # Regression: the cache was trusted forever, so a newly registered
+        # tool never appeared in `arsenal search`. Only the newcomer is probed;
+        # the tools already cached are not asked again.
+        path, builds = cache
+        older = [t.name for t in TOOLS][:-1]
+        doc = _cache_doc(older)
+        doc["tools"] = [{"tool": name, "available": True} for name in older]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        document = index.load(prefer="source")
+        assert builds == []
+        assert self.probes == [TOOLS[-1].name]
+        assert [e["tool"] for e in document["tools"]] == [t.name for t in TOOLS]
+        assert document["built_from"]["tools"] == [t.name for t in TOOLS]
+
+    def test_a_different_prefer_mode_rebuilds_the_index(self, cache):
+        path, builds = cache
+        path.write_text(json.dumps(_cache_doc([t.name for t in TOOLS], "source")), encoding="utf-8")
+        index.load(prefer="installed")
+        assert builds == ["installed"]
+
+    def test_a_different_workspace_rebuilds_the_index(self, cache, tmp_path):
+        path, builds = cache
+        doc = _cache_doc([t.name for t in TOOLS], workspace=tmp_path / "elsewhere")
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == ["source"]
+
+    def test_a_corrupt_cache_is_rebuilt_not_raised(self, cache):
+        path, builds = cache
+        path.write_text("{not json", encoding="utf-8")
+        index.load(prefer="source")
+        assert builds == ["source"]

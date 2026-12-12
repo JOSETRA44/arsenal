@@ -19,7 +19,7 @@ from arsenal.registry import Tool
 from arsenal.runner import ToolUnavailable, _run_once, invoke
 
 REAL_WHICH = shutil.which
-FAKE_CLI = Path(__file__).resolve().parent / "fixtures" / "fake_cli.py"
+FAKE_TOOL = Path(__file__).resolve().parent / "fixtures" / "fake_tool.py"
 
 
 @pytest.fixture
@@ -52,7 +52,7 @@ class TestMissingRuntime:
 
     def test_invoke_raises_tool_unavailable_not_file_not_found(self, workspace, monkeypatch):
         hide(monkeypatch, "go")
-        with pytest.raises(ToolUnavailable, match="`go` is not on PATH"):
+        with pytest.raises(ToolUnavailable, match="go is not installed or not on PATH"):
             invoke(go_tool(workspace), ["--help"])
 
     def test_a_launcher_that_vanishes_is_reported_not_raised(self, workspace):
@@ -61,7 +61,8 @@ class TestMissingRuntime:
         tool = Tool(name="t", project_dir="x", script="t", summary="s")
         run = _run_once(tool, [str(workspace / "no-such-launcher")], ["--help"], timeout=10, env=None)
         assert run.exit_code == 127
-        assert "cannot start" in run.stderr
+        assert run.launcher_missing
+        assert "not installed or not on PATH" in run.stderr
 
     def test_doctor_grades_it_as_unavailable_with_the_right_fix(self, workspace, monkeypatch):
         hide(monkeypatch, "go")
@@ -75,18 +76,18 @@ class TestMissingRuntime:
 
     def test_index_build_survives_it_and_still_probes_the_rest(self, workspace, monkeypatch):
         hide(monkeypatch, "go")
-        fake = registry.adhoc([sys.executable, str(FAKE_CLI)], name="fake")
+        fake = registry.adhoc([sys.executable, str(FAKE_TOOL), "cli"], name="fake")
         document = index.build([go_tool(workspace), fake], timeout=30)
         by_tool = {e["tool"]: e for e in document["tools"]}
         assert by_tool["mef"]["available"] is False
         assert "go" in by_tool["mef"]["error"]
-        assert by_tool["fake"]["manifest"]["name"] == "fake"
+        assert by_tool["fake"]["manifest"]["name"] == "bcrp"
 
     def test_run_exits_3_instead_of_crashing(self, workspace, monkeypatch, capsys):
         hide(monkeypatch, "go")
         monkeypatch.setitem(cli.BY_NAME, "mef", go_tool(workspace))
         assert cli.main(["run", "mef", "--help"]) == 3
-        assert "`go` is not on PATH" in capsys.readouterr().err
+        assert "go is not installed or not on PATH" in capsys.readouterr().err
 
     def test_list_says_no_runtime_rather_than_source(self, workspace, monkeypatch, capsys):
         hide(monkeypatch, "go")
@@ -143,7 +144,7 @@ def test_manifest_summaries_are_the_help_text_not_the_command_name():
 
 
 def _manifest_tool(workspace, name: str) -> Tool:
-    return registry.adhoc([sys.executable, str(FAKE_CLI)], name=name)
+    return registry.adhoc([sys.executable, str(FAKE_TOOL), "cli"], name=name)
 
 
 class TestIndexCache:
@@ -155,7 +156,8 @@ class TestIndexCache:
             tool=t.name, available=False, summary="", tags=(), auth="none", error="probed"))
         second = index.load(tools=tools, prefer="installed")
         assert probes == ["fake"]
-        assert second["prefer"] == "installed" and first["prefer"] == "source"
+        assert second["built_from"]["prefer"] == "installed"
+        assert first["built_from"]["prefer"] == "source"
 
     def test_a_cache_built_for_another_workspace_is_not_reused(self, workspace, monkeypatch, tmp_path_factory):
         tools = [_manifest_tool(workspace, "fake")]
@@ -176,7 +178,7 @@ class TestIndexCache:
         # Only the new tool costs a subprocess; the cached one is reused.
         assert probes == ["newcomer"]
         assert [e["tool"] for e in document["tools"]] == ["fake", "newcomer"]
-        assert index.search(document, "cited_by_count")
+        assert index.search(document, "fixture_value")
 
     def test_an_unchanged_cache_is_served_without_probing(self, workspace, monkeypatch):
         tools = [_manifest_tool(workspace, "fake")]
