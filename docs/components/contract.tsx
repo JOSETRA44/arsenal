@@ -55,7 +55,7 @@ export function Contract() {
     <Section
       id="contract"
       eyebrow="The shared contract"
-      title="Why seven things behave like one"
+      title="Why eight things behave like one"
       lede="Every server implements the same command contract. An agent that can drive one can drive all of them, and a script written against one keeps working against the next."
     >
       <div className="grid gap-12 lg:grid-cols-2 lg:gap-16">

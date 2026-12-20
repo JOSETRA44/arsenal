@@ -37,15 +37,26 @@ It has zero runtime dependencies, on purpose: it has to run from a bare
 checkout in order to audit tools that are not installed yet.
 
 > **Where the spec lives.** `ARSENAL-SPEC.md` sits in the workspace root, next
-> to the tool checkouts, not in this repository. The arsenal finds the
-> workspace by looking for that file above itself or above the current
-> directory; set `ARSENAL_WORKSPACE=/path/to/MCPs` to point at it explicitly.
+> to the tool checkouts. It is not in this repository and not in the published
+> package. The arsenal only uses it to *find* the workspace (it looks for that
+> file above itself or above the current directory; set
+> `ARSENAL_WORKSPACE=/path/to/MCPs` to point at it explicitly). The doctor's
+> rules are built into the code:
 > [What the doctor checks](#what-the-doctor-checks) below lists every rule the
 > audit actually enforces, so this repository is readable on its own.
 
 ## Install
 
-Requires Python 3.11 or newer.
+Requires Python 3.11 or newer. The PyPI package is `research-arsenal`; the
+command it installs is `arsenal`. (The name `arsenal` on PyPI belongs to an
+unrelated project.)
+
+```bash
+uv tool install research-arsenal   # or: pipx install research-arsenal
+```
+
+PyPI gets each release from its version tag (`v0.1.0` and later); before that
+tag exists, or to run the development version, install from GitHub:
 
 ```bash
 uv tool install git+https://github.com/JOSETRA44/arsenal.git
@@ -82,8 +93,12 @@ either run it from inside the workspace or say where it is:
 export ARSENAL_WORKSPACE=/path/to/MCPs
 ```
 
-Without a workspace every tool shows as `missing` (unless it is installed on
-PATH) and `arsenal` prints a note saying how to fix it.
+Without a workspace (the normal state right after `uv tool install`), tools
+whose CLI is installed on PATH are still found, run and audited; only tools
+that are neither on PATH nor checked out show as `missing`, and `arsenal`
+prints a note saying so and how to point it at checkouts.
+`arsenal doctor --cmd "<command>"` grades any CLI against the contract
+without a workspace at all.
 
 Each tool also needs its own runtime to run from source: `uv` for the Python
 tools, `node`/`npm` for `consultdn`, `go` for `mef`, `dotnet` for `iadetector`.
@@ -231,8 +246,8 @@ arsenal verify --skip-install    # when everything is already installed
 ```
 
 One project failing never stops the rest: each step is reported with its exit
-code and the most useful line of its output, so seven passing and one broken
-reads as seven passing and one broken. A project whose checkout is missing is
+code and the most useful line of its output, so a run where one project breaks
+reports that one as broken and every other as passing. A project whose checkout is missing is
 reported as such instead of being handed to its installer.
 
 What "install" means differs per ecosystem, and only some of them put a command

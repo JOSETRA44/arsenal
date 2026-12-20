@@ -1,0 +1,64 @@
+name: Release
+
+# Runs only when a maintainer pushes a `v*` tag. Before the first run: add the pending
+# trusted publisher on pypi.org (project research-arsenal, owner JOSETRA44, repository
+# arsenal, workflow release.yml, environment pypi) and make sure the tag points at a
+# commit on main. arsenal is a CLI, not an MCP server, so there is no MCP Registry step.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: "0.13.14"
+  TWINE_VERSION: "7.0.0"
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing (configure the publisher on pypi.org first)
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # full history, needed for the ancestry check below
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+      - name: Tag is on main
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Version tag matches pyproject, __version__ and CHANGELOG
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$V"
+          test "$(python3 -c 'import ast, sys; t = ast.parse(open("src/arsenal/__init__.py").read()); print(next(n.value.value for n in t.body if isinstance(n, ast.Assign) and n.targets[0].id == "__version__"))')" = "$V"
+          grep -qE "^## \[$V\]" CHANGELOG.md
+      - name: Lint, types and the hermetic suite
+        run: |
+          uv sync --locked
+          uv run --locked ruff check .
+          uv run --locked mypy
+          uv run --locked pytest -q
+      - name: Build sdist and wheel (wheel is built from the sdist)
+        run: uv build
+      - name: Check package metadata
+        run: uvx "twine==${TWINE_VERSION}" check --strict dist/*
+      - name: The built wheel works on its own in a clean virtualenv
+        run: |
+          uv venv "$RUNNER_TEMP/smoke" --python 3.13 --no-project
+          uv pip install --python "$RUNNER_TEMP/smoke" dist/*.whl
+          test "$("$RUNNER_TEMP/smoke/bin/arsenal" -q -f json describe | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')" = "${GITHUB_REF_NAME#v}"
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -I "$GITHUB_WORKSPACE/scripts/smoke_installed.py"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from . import registry
 from .process import command
 from .registry import TOOLS, Tool
 
@@ -66,6 +67,12 @@ def _no_checkout(tool: Tool, step: str) -> StepResult | None:
     """
     if tool.path.is_dir():
         return None
+    if not registry.WORKSPACE_FOUND:
+        return StepResult(
+            tool.name, step, False, 3, 0.0,
+            f"no workspace found, so no checkout of {tool.project_dir} - clone it and set "
+            "ARSENAL_WORKSPACE to the folder that holds it",
+        )
     return StepResult(
         tool.name, step, False, 3, 0.0,
         f"no checkout at {tool.path} - clone {tool.project_dir} there, or set ARSENAL_WORKSPACE",

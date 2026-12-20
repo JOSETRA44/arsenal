@@ -6,7 +6,9 @@ import { servers, totalCommands } from "@/content/servers.generated";
  * Real output from `arsenal verify`, trimmed to fit.
  *
  * Copied from an actual run rather than composed: a fabricated terminal
- * transcript on a page about verification would be self-defeating.
+ * transcript on a page about verification would be self-defeating. That run
+ * predates mef; the closing line is the summary `arsenal verify` prints
+ * (src/arsenal/cli.py), so its count follows the catalogue.
  */
 const TRANSCRIPT = `$ arsenal verify
 
@@ -23,7 +25,7 @@ openalex    audit    yes          0        0  10/10 checks
 consultdn   build    yes          0      4.0
 iadetector  test     yes          0     14.3  Superado: 77, Con error: 0
 
-All 7 servers install, test and audit clean.`;
+All ${servers.length} servers install, test and audit clean.`;
 
 function Step({
   index,
@@ -59,10 +61,10 @@ export function Verify() {
     <Section
       id="verify"
       eyebrow="One command"
-      title="Install all seven, then prove they work"
+      title="Install all eight, then prove they work"
       lede={
-        `Seven projects across three ecosystems means seven install incantations and ` +
-        `seven test runners. This collapses all of it into one command that installs, ` +
+        `Eight projects across four runtimes (Python, Node, .NET, Go) means eight ` +
+        `install incantations and eight test runners. This collapses all of it into one command that installs, ` +
         `tests and audits every server — and exits non-zero if any of it fails.`
       }
     >

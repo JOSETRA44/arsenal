@@ -7,16 +7,25 @@
  * command that does not exist.
  *
  * Run:  npm run content
+ *
+ * Full mode asks every registered CLI, so it needs a maintainer's workspace
+ * (all eight checkouts, or all eight installed on PATH). To refresh only some
+ * tools - e.g. from a bare clone with just one published CLI on PATH - pass
+ * their slugs; every other entry is kept exactly as committed:
+ *
+ *   ARSENAL_WORKSPACE=/empty/dir node scripts/generate-content.mjs --only mef
+ *
+ * In that mode a listed tool that fails to describe itself is still an error.
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ARSENAL = resolve(HERE, "..", "..");
-const WORKSPACE = resolve(ARSENAL, "..");
+const WORKSPACE = process.env.ARSENAL_WORKSPACE || resolve(ARSENAL, "..");
 const OUT = resolve(HERE, "..", "content", "servers.generated.ts");
 
 /** Editorial copy the manifests cannot know: why a reader should care. */
@@ -83,6 +92,22 @@ const EDITORIAL = {
       "List Peru's departments with their codes",
       "What's the census profile for this region?",
       "Find indicators about literacy",
+    ],
+  },
+  mef: {
+    slug: "mef",
+    name: "MEF",
+    pkg: "mef-mcp",
+    ecosystem: "npm",
+    install: "npx -y mef-mcp",
+    tagline: "Peru's public budget and investment projects.",
+    blurb:
+      "Budget execution for every ministry, region and municipality from Consulta Amigable, public investment projects from Invierte.pe, and the MEF open-data portal. Fully public — no key — and it writes the deliverable as Excel, HTML or Markdown.",
+    accent: "yellow",
+    asks: [
+      "How much did the Ministry of Health spend, and on what?",
+      "Which regions execute the least investment?",
+      "How is this investment project going?",
     ],
   },
   undata: {
@@ -178,18 +203,66 @@ function shape(entry) {
   };
 }
 
-const ORDER = ["openalex", "scopus", "bcrp", "inei", "undata", "consultdn", "iadetector"];
+const ORDER = ["openalex", "scopus", "bcrp", "inei", "mef", "undata", "consultdn", "iadetector"];
 
-const servers = readIndex()
+/** `--only a,b` or `--only a --only b`: the slugs to refresh; null = all. */
+function parseOnly(argv) {
+  const picked = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--only") picked.push(...(argv[++i] ?? "").split(","));
+    else if (arg.startsWith("--only=")) picked.push(...arg.slice(7).split(","));
+    else throw new Error(`Unknown argument: ${arg}`);
+  }
+  const slugs = picked.map((s) => s.trim()).filter(Boolean);
+  const unknown = slugs.filter((s) => !ORDER.includes(s));
+  if (unknown.length) throw new Error(`Unknown slug(s): ${unknown.join(", ")}`);
+  return slugs.length ? slugs : null;
+}
+
+/** The entries currently committed in OUT, keyed by slug. */
+function readCommitted() {
+  let text;
+  try {
+    text = readFileSync(OUT, "utf8");
+  } catch {
+    return new Map();
+  }
+  const match = text.match(/export const servers: Server\[\] = ([\s\S]*?);\n\nexport const totalCommands/);
+  if (!match) throw new Error(`Cannot find the servers array in ${OUT}; regenerate it in full.`);
+  return new Map(JSON.parse(match[1]).map((s) => [s.slug, s]));
+}
+
+const only = parseOnly(process.argv.slice(2));
+const fresh = readIndex()
   .map(shape)
   .filter(Boolean)
+  .filter((s) => !only || only.includes(s.slug));
+
+if (only) {
+  const got = fresh.map((s) => s.slug);
+  const failed = only.filter((s) => !got.includes(s) || !fresh.find((f) => f.slug === s).commandCount);
+  if (failed.length) {
+    throw new Error(
+      `Could not describe: ${failed.join(", ")}. Put the CLI on PATH or set ARSENAL_WORKSPACE.`,
+    );
+  }
+}
+
+const merged = only ? readCommitted() : new Map();
+for (const s of fresh) merged.set(s.slug, s);
+
+const servers = [...merged.values()]
+  .filter((s) => ORDER.includes(s.slug))
   .sort((a, b) => ORDER.indexOf(a.slug) - ORDER.indexOf(b.slug));
 
-if (servers.length !== ORDER.length) {
-  const found = servers.map((s) => s.slug);
+// An entry with no commands is a tool that failed to describe itself (shape()
+// still returns its editorial copy), so it must not count as described.
+if (servers.filter((s) => s.commandCount > 0).length !== ORDER.length) {
+  const found = servers.filter((s) => s.commandCount > 0).map((s) => s.slug);
   const missing = ORDER.filter((s) => !found.includes(s));
   throw new Error(
-    `Only ${servers.length}/${ORDER.length} servers described. Missing: ${missing.join(", ")}. ` +
+    `Only ${found.length}/${ORDER.length} servers described. Missing: ${missing.join(", ")}. ` +
       "Run `arsenal doctor --prefer source` to see which one failed to describe itself.",
   );
 }

@@ -26,6 +26,7 @@ FAKE_TOOL = Path(__file__).resolve().parent / "fixtures" / "fake_tool.py"
 def workspace(tmp_path, monkeypatch):
     """An empty fake workspace, and an index cache that lives inside it."""
     monkeypatch.setattr(registry, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(registry, "WORKSPACE_FOUND", True)
     monkeypatch.setattr(index, "cache_path", lambda: tmp_path / ".cache" / "index.json")
     return tmp_path
 
@@ -218,3 +219,46 @@ def test_live_cache_check_reports_a_broken_second_call(monkeypatch):
     doctor._check_live(report, tool, {"commands": [{"name": "c", "summary": "s", "examples": ["t c"]}]}, 10)
     checks = {f.check: f.status for f in report.findings}
     assert checks.get("live.cache") == "fail"
+
+
+# --- with no workspace, the fix pointed at a guessed path inside site-packages
+
+
+class TestNoWorkspaceFound:
+    """Right after `pip install research-arsenal` there is no ARSENAL-SPEC.md
+    anywhere, so WORKSPACE is a guess (inside the venv). Every message used to
+    say "clone X into <that guess>"; they must instead say what still works and
+    how to get the rest, without naming the guess as a place to clone into."""
+
+    def tool(self) -> Tool:
+        return Tool(name="ghost", project_dir="Ghost-mcp", script="no-such-ghost", summary="s")
+
+    def test_install_hint_offers_path_or_workspace_not_the_guess(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        hint = self.tool().install_hint()
+        assert "`no-such-ghost` is on PATH" in hint
+        assert "ARSENAL_WORKSPACE" in hint
+        assert str(workspace) not in hint
+
+    def test_a_found_workspace_still_names_the_clone_target(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", True)
+        assert f"into {workspace}" in self.tool().install_hint()
+
+    def test_doctor_reports_no_workspace_instead_of_a_bogus_path(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        report = doctor.audit(self.tool())
+        detail = " ".join(f"{f.detail} {f.hint}" for f in report.findings)
+        assert "no workspace was found" in detail
+        assert str(workspace) not in detail
+
+    def test_lifecycle_does_not_point_at_the_guess(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        result = lifecycle._no_checkout(self.tool(), "test")
+        assert result is not None and not result.ok
+        assert "ARSENAL_WORKSPACE" in result.detail
+        assert str(workspace) not in result.detail
+
+    def test_the_hint_says_the_spec_is_not_shipped_and_path_tools_still_work(self):
+        hint = registry.WORKSPACE_HINT
+        assert "not shipped with this package" in hint
+        assert "on PATH are still found" in hint
