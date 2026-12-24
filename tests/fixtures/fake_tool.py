@@ -14,7 +14,10 @@ cached, which is itself a useful failure to audit. ``FAKE_TOOL_HANG=<seconds>``
 makes the CLI print a line and then stall, to exercise timeouts.
 ``FAKE_TOOL_BREAK=count`` reports a count that disagrees with the rows, and
 ``FAKE_TOOL_BREAK=describe`` makes ``describe --json`` fail, so the audit can be
-shown to catch both. Stdlib only.
+shown to catch both. ``FAKE_TOOL_BREAK=crash`` makes every CLI call die at
+start-up with a deep Python traceback, as a tool with a broken import does, and
+``FAKE_TOOL_SERVER_VERSION`` makes the MCP server announce a version other than
+the manifest's. Stdlib only.
 """
 
 from __future__ import annotations
@@ -106,7 +109,16 @@ def _series(args: list[str]) -> int:
     return 0
 
 
+def _crash(depth: int) -> None:
+    if depth:
+        _crash(depth - 1)
+    raise ModuleNotFoundError("No module named 'fixture_dependency'")
+
+
 def cli(args: list[str]) -> int:
+    if os.environ.get("FAKE_TOOL_BREAK") == "crash":
+        # Deep enough that the stack alone outgrows any detail limit.
+        _crash(40)
     hang = os.environ.get("FAKE_TOOL_HANG")
     if hang:
         # A tool that starts talking and then never finishes.
@@ -150,7 +162,10 @@ def mcp() -> int:
             result = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "bcrp-fixture", "version": VERSION},
+                "serverInfo": {
+                    "name": "bcrp-fixture",
+                    "version": os.environ.get("FAKE_TOOL_SERVER_VERSION", VERSION),
+                },
             }
         elif method == "tools/list":
             result = {

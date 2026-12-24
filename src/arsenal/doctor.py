@@ -178,12 +178,14 @@ def _check_mcp(report: Report, tool: Tool, timeout: int, prefer: str) -> None:
                 hint="Set the API key in the environment, then re-run with --mcp.",
             )
             return
-        report.add(
-            "mcp",
-            "fail",
-            "handshake failed: " + (result.error or "unknown"),
-            hint="Run the server command by hand to see what it prints on stderr.",
-        )
+        # Name the exact command: "run the server by hand" is no help to someone
+        # who does not know which of several entry points the audit started.
+        hint = "Run it by hand to see its full stderr: " + " ".join(candidates[0]) + "."
+        if not tool.command:
+            # A checkout that was never built (dotnet's --no-build route, node's
+            # dist/) fails exactly like a broken one; building it is one command.
+            hint += f" If the checkout was never built, run `arsenal install {tool.name}` first."
+        report.add("mcp", "fail", "handshake failed: " + (result.error or "unknown"), hint=hint)
         return
 
     name = result.server_name or "unnamed"
@@ -192,6 +194,7 @@ def _check_mcp(report: Report, tool: Tool, timeout: int, prefer: str) -> None:
         "pass",
         f"{name} v{result.server_version or '?'} — {len(result.tools)} tools over MCP",
     )
+    _check_mcp_version(report, result.server_version)
 
     if not result.tools:
         report.add(
@@ -216,6 +219,48 @@ def _check_mcp(report: Report, tool: Tool, timeout: int, prefer: str) -> None:
         report.add("mcp.tools", "pass", f"all {len(result.tools)} tools carry a description")
 
 
+def _check_mcp_version(report: Report, server_version: str | None) -> None:
+    """Compare the version the server announces with the CLI manifest's.
+
+    Both halves ship from one project, so they should agree. When they do not,
+    the usual cause is the Python MCP SDK: a server built without an explicit
+    version announces the SDK's own (openalex-mcp 0.2.0 introduced itself as
+    "v1.30.0", the installed ``mcp`` package), so a client - and this report -
+    would show a version the project never had.
+    """
+    declared = str((report.manifest or {}).get("version") or "").strip()
+    announced = str(server_version or "").strip()
+    if not declared or not announced:
+        return
+    if _same_version(announced, declared):
+        report.add("mcp.version", "pass", f"server and CLI both report {declared}")
+        return
+    report.add(
+        "mcp.version",
+        "warn",
+        f"MCP server announces version {announced}, the CLI manifest says {declared}",
+        hint="Set the server's version explicitly. The Python MCP SDK otherwise announces its own: "
+        "Server(name, version=__version__), or for its FastMCP, which takes no version argument, "
+        "mcp._mcp_server.version = __version__ (as bcrp-mcp does).",
+    )
+
+
+def _same_version(a: str, b: str) -> bool:
+    """Equal up to a ``v`` prefix and trailing ``.0`` parts.
+
+    .NET announces its four-part assembly version (``1.0.0.0``) for a package
+    versioned ``1.0.0``; calling that a mismatch would be a false warning.
+    """
+
+    def parts(version: str) -> list[str]:
+        items = version.strip().lstrip("vV").split(".")
+        while len(items) > 1 and items[-1] == "0":
+            items.pop()
+        return items
+
+    return parts(a) == parts(b)
+
+
 def _check_help(report: Report, run: Invocation) -> None:
     if run.timed_out:
         report.add(
@@ -226,14 +271,40 @@ def _check_help(report: Report, run: Invocation) -> None:
         )
         return
     if run.exit_code != 0:
+        # The exit code alone ("exited 134") is not something anyone can act
+        # on; the tool's own last words usually name the cause.
+        cause = _cause(run)
         report.add(
             "help",
             "fail",
-            "`--help` exited " + str(run.exit_code),
+            "`--help` exited " + str(run.exit_code) + (": " + cause if cause else ""),
             hint="`--help` must exit 0 so a caller can probe a tool safely.",
         )
         return
     report.add("help", "pass", "`--help` exits 0")
+
+
+def _cause(run: Invocation, limit: int = 200) -> str:
+    """The part of a failed run's output that says why it failed, on one line.
+
+    Where that is depends on who wrote it. A Python traceback names its cause
+    on the *last* line, after a stack that easily exceeds any sensible limit,
+    so cutting from the front kept "Traceback (most recent call last):" and
+    lost the exception. .NET and most CLIs lead with the error instead. So: a
+    traceback yields its final line, anything else its opening text.
+    """
+    text = (run.stderr or run.stdout).strip()
+    if not text:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if any(line.startswith("Traceback (most recent call last)") for line in lines):
+        return lines[-1][:limit]
+    # Typer/rich draw errors in a box whose border alone filled the limit, so
+    # undata's "No such command 'describe'" never made it into the report.
+    return " ".join(text.translate(_BOX_DRAWING).split())[:limit]
+
+
+_BOX_DRAWING = {code: " " for code in range(0x2500, 0x2580)}
 
 
 def _check_describe(
@@ -249,7 +320,7 @@ def _check_describe(
         )
         return None
     if run.exit_code != 0:
-        detail = (run.stderr or run.stdout).strip()[:200]
+        detail = _cause(run)
         report.add(
             "describe",
             "fail",
@@ -378,7 +449,7 @@ def _check_live(
     run = invoke(tool, [*args, "--format", "json"], timeout=timeout, prefer=prefer)
     payload = run.json()
     if payload is None:
-        detail = (run.stderr or run.stdout).strip()[:160]
+        detail = _cause(run, limit=160)
         report.add(
             "live.envelope",
             "fail",
@@ -464,7 +535,7 @@ def _check_live(
         # The first call produced an envelope and the identical second one did
         # not - the classic broken cache *read* path. Saying nothing here used
         # to leave the tool graded compliant with one check quietly missing.
-        detail = (again.stderr or again.stdout).strip()[:160]
+        detail = _cause(again, limit=160)
         report.add(
             "live.cache",
             "fail",

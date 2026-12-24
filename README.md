@@ -154,7 +154,8 @@ summary or row fields.
 which `--prefer` it was built for and is rebuilt when either changes. Tools
 added to the registry since the last build, and tools that were unavailable
 then but can run now, are probed on the next search without a full rebuild;
-tools removed from the registry drop out. What it cannot notice is a tool whose
+tools removed from the registry drop out, and each tool's registry summary,
+tags and auth are always read fresh. What it cannot notice is a tool whose
 manifest changed (a new command, a renamed field), because checking would mean
 running every tool. Run `arsenal index --refresh` after changing a tool's CLI.
 
@@ -226,6 +227,7 @@ These are the rules `src/arsenal/doctor.py` enforces, which is the part of
 | `live.cache` (`--live`) | the same call repeated reports `cached: true` | warn if `cached` is false; fail if the second call returns no envelope |
 | `mcp` (`--mcp`) | `initialize` + `tools/list` succeed over stdio | warn if the server exits 4 (missing credentials); fail otherwise |
 | `mcp.tools` (`--mcp`) | the server lists tools and each has a description | warn |
+| `mcp.version` (`--mcp`) | the version the server announces matches the CLI manifest's `version` (skipped when either is missing) | warn |
 
 The live check runs the first example of a command that calls the network. A
 command opts out with `"network": false` in the manifest; commands such as
@@ -284,6 +286,11 @@ exits with code 4 (the contract's auth code) is *fine* — the environment simpl
 has no API key, which is one line for the user to set, so that is a warning. A
 server that crashes, hangs, or exits any other way is a defect, and the report
 carries its exit code and its own stderr instead of a bare timeout.
+
+It also compares the version the server announces with the CLI manifest's. A
+Python server built on the MCP SDK without an explicit version announces the
+SDK's version instead of its own (`openalex-mcp` 0.2.0 introduces itself as
+1.30.0), so a mismatch is reported as a warning rather than relayed as fact.
 
 ### `arsenal run <tool> [args...]` — passthrough
 

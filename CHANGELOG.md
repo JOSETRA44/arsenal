@@ -38,6 +38,17 @@ Nothing before this version was published.
 - `install`/`test` of a project with no checkout fail with a clear message.
 - `run` no longer drops every `--`, and arguments passed to Windows `.cmd`/`.bat`
   shims are escaped for `cmd.exe`.
+- A checkout that is a symlink is handed to its toolchain by its real path.
+  MSBuild given the link built `iadetector` without its embedded resources and
+  then failed, so `doctor` graded a healthy tool as broken.
+- A failing `--help` now carries the tool's own error, and failure details keep
+  the last line of a Python traceback (the cause) instead of its first 200
+  characters (the stack).
+- `doctor --mcp` flags a server whose announced version differs from its CLI
+  manifest (`mcp.version`, a warning), and a failed handshake names the exact
+  command that was run and the `arsenal install` step for unbuilt checkouts.
+- `arsenal search "exchange rate"`, the README's example, finds `bcrp`, and a
+  registry summary or tag change reaches `search` without `index --refresh`.
 - An MCP server that writes a lot to stderr is no longer reported as down; a
   quoted `|` no longer skips the `--live` check.
 - With no workspace found (the normal state right after installing the

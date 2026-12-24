@@ -182,6 +182,13 @@ def load(
         if raw is None or (not raw.get("available") and tool.candidates(prefer)):
             raw = probe(tool, timeout=timeout, prefer=prefer).to_dict()
             changed = True
+        # Summary, tags and auth come from the registry, which costs nothing to
+        # read, so they are never served stale: a reworded summary used to stay
+        # invisible to `search` until someone thought to pass --refresh.
+        current = {"summary": tool.summary, "tags": list(tool.tags), "auth": tool.auth}
+        if any(raw.get(key) != value for key, value in current.items()):
+            raw = {**raw, **current}
+            changed = True
         merged.append(raw)
     if not changed:
         return cached

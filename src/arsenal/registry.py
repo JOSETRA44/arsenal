@@ -117,7 +117,16 @@ class Tool:
 
     @property
     def path(self) -> Path:
-        return WORKSPACE / self.project_dir
+        """The checkout, with a symlinked checkout followed to where it really is.
+
+        Toolchains are handed this path, and not every one copes with a link:
+        MSBuild given ``ws/IAdetector-mcp`` -> ``~/src/iadetector-mcp`` mixes the
+        two spellings of the same directory, so it built a binary missing its
+        embedded resources and then failed outright on the next build
+        (CS0006), and the doctor reported a healthy tool as broken.
+        """
+        checkout = WORKSPACE / self.project_dir
+        return checkout.resolve() if self.project_dir and checkout.is_symlink() else checkout
 
     def mcp_candidates(self, prefer: str = "installed") -> list[list[str]]:
         """Argv prefixes that start the MCP server, best first.
@@ -288,7 +297,10 @@ TOOLS: tuple[Tool, ...] = (
         mcp_source=('uv', 'run', '--directory', '{dir}', '--no-sync', 'bcrp-mcp'),
         project_dir="BCRP-mcp",
         script="bcrp",
-        summary="Peru central bank time series: FX, inflation, GDP, reserves, rates.",
+        # "exchange rate" spelled out: the CLI's own manifest is in Spanish, so
+        # this summary is the only place `arsenal search "exchange rate"` (the
+        # README's example) can find it.
+        summary="Peru central bank time series: exchange rate (FX), inflation, GDP, reserves, rates.",
         tags=("economics", "peru", "time-series", "macro"),
     ),
     Tool(

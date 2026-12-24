@@ -184,7 +184,10 @@ def test_workspace_env_override_wins(monkeypatch, tmp_path):
     try:
         assert reloaded.WORKSPACE == tmp_path.resolve()
     finally:
-        monkeypatch.delenv("ARSENAL_WORKSPACE", raising=False)
+        # Restore the caller's value rather than deleting it: run inside a real
+        # workspace named by ARSENAL_WORKSPACE, deleting it re-resolved the
+        # registry to a guess and failed the workspace checks that follow.
+        monkeypatch.undo()
         importlib.reload(registry)
 
 
