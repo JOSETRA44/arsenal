@@ -37,15 +37,26 @@ It has zero runtime dependencies, on purpose: it has to run from a bare
 checkout in order to audit tools that are not installed yet.
 
 > **Where the spec lives.** `ARSENAL-SPEC.md` sits in the workspace root, next
-> to the tool checkouts, not in this repository. The arsenal finds the
-> workspace by looking for that file above itself or above the current
-> directory; set `ARSENAL_WORKSPACE=/path/to/MCPs` to point at it explicitly.
+> to the tool checkouts. It is not in this repository and not in the published
+> package. The arsenal only uses it to *find* the workspace (it looks for that
+> file above itself or above the current directory; set
+> `ARSENAL_WORKSPACE=/path/to/MCPs` to point at it explicitly). The doctor's
+> rules are built into the code:
 > [What the doctor checks](#what-the-doctor-checks) below lists every rule the
 > audit actually enforces, so this repository is readable on its own.
 
 ## Install
 
-Requires Python 3.11 or newer.
+Requires Python 3.11 or newer. The PyPI package is `research-arsenal`; the
+command it installs is `arsenal`. (The name `arsenal` on PyPI belongs to an
+unrelated project.)
+
+```bash
+uv tool install research-arsenal   # or: pipx install research-arsenal
+```
+
+PyPI gets each release from its version tag (`v0.1.0` and later); before that
+tag exists, or to run the development version, install from GitHub:
 
 ```bash
 uv tool install git+https://github.com/JOSETRA44/arsenal.git
@@ -82,8 +93,12 @@ either run it from inside the workspace or say where it is:
 export ARSENAL_WORKSPACE=/path/to/MCPs
 ```
 
-Without a workspace every tool shows as `missing` (unless it is installed on
-PATH) and `arsenal` prints a note saying how to fix it.
+Without a workspace (the normal state right after `uv tool install`), tools
+whose CLI is installed on PATH are still found, run and audited; only tools
+that are neither on PATH nor checked out show as `missing`, and `arsenal`
+prints a note saying so and how to point it at checkouts.
+`arsenal doctor --cmd "<command>"` grades any CLI against the contract
+without a workspace at all.
 
 Each tool also needs its own runtime to run from source: `uv` for the Python
 tools, `node`/`npm` for `consultdn`, `go` for `mef`, `dotnet` for `iadetector`.
@@ -139,7 +154,8 @@ summary or row fields.
 which `--prefer` it was built for and is rebuilt when either changes. Tools
 added to the registry since the last build, and tools that were unavailable
 then but can run now, are probed on the next search without a full rebuild;
-tools removed from the registry drop out. What it cannot notice is a tool whose
+tools removed from the registry drop out, and each tool's registry summary,
+tags and auth are always read fresh. What it cannot notice is a tool whose
 manifest changed (a new command, a renamed field), because checking would mean
 running every tool. Run `arsenal index --refresh` after changing a tool's CLI.
 
@@ -211,6 +227,7 @@ These are the rules `src/arsenal/doctor.py` enforces, which is the part of
 | `live.cache` (`--live`) | the same call repeated reports `cached: true` | warn if `cached` is false; fail if the second call returns no envelope |
 | `mcp` (`--mcp`) | `initialize` + `tools/list` succeed over stdio | warn if the server exits 4 (missing credentials); fail otherwise |
 | `mcp.tools` (`--mcp`) | the server lists tools and each has a description | warn |
+| `mcp.version` (`--mcp`) | the version the server announces matches the CLI manifest's `version` (skipped when either is missing) | warn |
 
 The live check runs the first example of a command that calls the network. A
 command opts out with `"network": false` in the manifest; commands such as
@@ -231,8 +248,8 @@ arsenal verify --skip-install    # when everything is already installed
 ```
 
 One project failing never stops the rest: each step is reported with its exit
-code and the most useful line of its output, so seven passing and one broken
-reads as seven passing and one broken. A project whose checkout is missing is
+code and the most useful line of its output, so a run where one project breaks
+reports that one as broken and every other as passing. A project whose checkout is missing is
 reported as such instead of being handed to its installer.
 
 What "install" means differs per ecosystem, and only some of them put a command
@@ -269,6 +286,11 @@ exits with code 4 (the contract's auth code) is *fine* — the environment simpl
 has no API key, which is one line for the user to set, so that is a warning. A
 server that crashes, hangs, or exits any other way is a defect, and the report
 carries its exit code and its own stderr instead of a bare timeout.
+
+It also compares the version the server announces with the CLI manifest's. A
+Python server built on the MCP SDK without an explicit version announces the
+SDK's version instead of its own (`openalex-mcp` 0.2.0 introduces itself as
+1.30.0), so a mismatch is reported as a warning rather than relayed as fact.
 
 ### `arsenal run <tool> [args...]` — passthrough
 

@@ -16,7 +16,7 @@ import pytest
 
 from arsenal import cli, doctor, index, lifecycle, registry
 from arsenal.registry import Tool
-from arsenal.runner import ToolUnavailable, _run_once, invoke
+from arsenal.runner import Invocation, ToolUnavailable, _run_once, invoke
 
 REAL_WHICH = shutil.which
 FAKE_TOOL = Path(__file__).resolve().parent / "fixtures" / "fake_tool.py"
@@ -26,6 +26,7 @@ FAKE_TOOL = Path(__file__).resolve().parent / "fixtures" / "fake_tool.py"
 def workspace(tmp_path, monkeypatch):
     """An empty fake workspace, and an index cache that lives inside it."""
     monkeypatch.setattr(registry, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(registry, "WORKSPACE_FOUND", True)
     monkeypatch.setattr(index, "cache_path", lambda: tmp_path / ".cache" / "index.json")
     return tmp_path
 
@@ -218,3 +219,154 @@ def test_live_cache_check_reports_a_broken_second_call(monkeypatch):
     doctor._check_live(report, tool, {"commands": [{"name": "c", "summary": "s", "examples": ["t c"]}]}, 10)
     checks = {f.check: f.status for f in report.findings}
     assert checks.get("live.cache") == "fail"
+
+
+# --- with no workspace, the fix pointed at a guessed path inside site-packages
+
+
+class TestNoWorkspaceFound:
+    """Right after `pip install research-arsenal` there is no ARSENAL-SPEC.md
+    anywhere, so WORKSPACE is a guess (inside the venv). Every message used to
+    say "clone X into <that guess>"; they must instead say what still works and
+    how to get the rest, without naming the guess as a place to clone into."""
+
+    def tool(self) -> Tool:
+        return Tool(name="ghost", project_dir="Ghost-mcp", script="no-such-ghost", summary="s")
+
+    def test_install_hint_offers_path_or_workspace_not_the_guess(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        hint = self.tool().install_hint()
+        assert "`no-such-ghost` is on PATH" in hint
+        assert "ARSENAL_WORKSPACE" in hint
+        assert str(workspace) not in hint
+
+    def test_a_found_workspace_still_names_the_clone_target(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", True)
+        assert f"into {workspace}" in self.tool().install_hint()
+
+    def test_doctor_reports_no_workspace_instead_of_a_bogus_path(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        report = doctor.audit(self.tool())
+        detail = " ".join(f"{f.detail} {f.hint}" for f in report.findings)
+        assert "no workspace was found" in detail
+        assert str(workspace) not in detail
+
+    def test_lifecycle_does_not_point_at_the_guess(self, workspace, monkeypatch):
+        monkeypatch.setattr(registry, "WORKSPACE_FOUND", False)
+        result = lifecycle._no_checkout(self.tool(), "test")
+        assert result is not None and not result.ok
+        assert "ARSENAL_WORKSPACE" in result.detail
+        assert str(workspace) not in result.detail
+
+    def test_the_hint_says_the_spec_is_not_shipped_and_path_tools_still_work(self):
+        hint = registry.WORKSPACE_HINT
+        assert "not shipped with this package" in hint
+        assert "on PATH are still found" in hint
+
+
+# --- found 2026-12-24 by running the doctor against the real checkouts -------
+
+
+def fake_cli_tool(monkeypatch, *, env: dict[str, str] | None = None, mcp: bool = False) -> Tool:
+    for key, value in (env or {}).items():
+        monkeypatch.setenv(key, value)
+    return registry.adhoc(
+        [sys.executable, str(FAKE_TOOL), "cli"],
+        name="fake",
+        mcp_command=[sys.executable, str(FAKE_TOOL), "mcp"] if mcp else None,
+    )
+
+
+class TestRealWorldDoctor:
+    def test_a_symlinked_checkout_is_handed_to_toolchains_by_its_real_path(self, workspace, tmp_path_factory):
+        # MSBuild given the link spelling built iadetector without its embedded
+        # resources, then failed (CS0006): a healthy tool graded broken.
+        real = tmp_path_factory.mktemp("elsewhere") / "IAdetector-mcp"
+        (real / "src" / "IAdetector.Cli").mkdir(parents=True)
+        (real / "src" / "IAdetector.Mcp").mkdir(parents=True)
+        (workspace / "IAdetector-mcp").symlink_to(real, target_is_directory=True)
+        tool = registry.BY_NAME["iadetector"]
+        assert tool.path == real.resolve()
+        assert tool.install_command()[-1] == str(real.resolve())
+        routes = [*tool._source_routes(), [part.replace("{dir}", str(tool.path)) for part in tool.mcp_source]]
+        assert routes and all(str(workspace) not in part for argv in routes for part in argv)
+
+    def test_a_crash_at_startup_names_its_cause_in_every_finding(self, monkeypatch):
+        # `--help` used to say only "exited 1", and `describe` kept the first
+        # 200 characters of the traceback, which are the stack, not the cause.
+        report = doctor.audit(fake_cli_tool(monkeypatch, env={"FAKE_TOOL_BREAK": "crash"}))
+        by_check = {f.check: f for f in report.findings}
+        for check in ("help", "describe"):
+            assert by_check[check].status == "fail"
+            assert "No module named 'fixture_dependency'" in by_check[check].detail, check
+
+    def test_an_mcp_server_announcing_another_version_is_flagged(self, monkeypatch):
+        # openalex-mcp 0.2.0 introduced itself as v1.30.0 - the mcp SDK's
+        # version - and the doctor relayed that as a plain pass.
+        tool = fake_cli_tool(monkeypatch, env={"FAKE_TOOL_SERVER_VERSION": "1.30.0"}, mcp=True)
+        report = doctor.audit(tool, mcp=True)
+        finding = next(f for f in report.findings if f.check == "mcp.version")
+        assert finding.status == "warn"
+        assert "1.30.0" in finding.detail and "9.9.9" in finding.detail
+        assert report.compliant  # a misreported version is not a broken server
+
+    def test_an_mcp_server_agreeing_with_its_cli_passes_the_version_check(self, monkeypatch):
+        report = doctor.audit(fake_cli_tool(monkeypatch, mcp=True), mcp=True)
+        assert {f.check: f.status for f in report.findings}["mcp.version"] == "pass"
+
+    def test_a_failed_handshake_names_the_command_and_the_build_step(self, workspace, monkeypatch):
+        # iadetector's server route is `dotnet run --no-build`; on an unbuilt
+        # checkout the only advice was "run the server command by hand".
+        (workspace / "srv").mkdir()
+        tool = Tool(
+            name="srv", project_dir="srv", script="no-such-srv-cli", summary="s",
+            mcp_source=(sys.executable, "-c", "import sys; sys.exit('not built')"),
+        )
+        doctor._check_mcp(report := doctor.Report(tool="srv"), tool, timeout=30, prefer="source")
+        finding = report.failed[0]
+        assert finding.check == "mcp"
+        assert sys.executable in finding.hint
+        assert "arsenal install srv" in finding.hint
+
+    def test_the_readme_search_example_finds_the_tool_the_readme_says_answers_it(self):
+        # bcrp's manifest is in Spanish ("tipo de cambio") and its summary said
+        # "FX", so `arsenal search "exchange rate"` found nothing for it.
+        document = {
+            "tools": [
+                {"tool": t.name, "available": True, "summary": t.summary, "tags": list(t.tags),
+                 "auth": t.auth, "manifest": {"commands": [{"name": "x", "summary": "x"}]}}
+                for t in registry.TOOLS
+            ]
+        }
+        assert "bcrp" in {hit["tool"] for hit in index.search(document, "exchange rate")}
+
+    def test_a_dotnet_four_part_version_is_not_a_mismatch(self, monkeypatch):
+        # IAdetector.Mcp announces its assembly version 1.0.0.0 for 1.0.0.
+        tool = fake_cli_tool(monkeypatch, env={"FAKE_TOOL_SERVER_VERSION": "9.9.9.0"}, mcp=True)
+        report = doctor.audit(tool, mcp=True)
+        assert {f.check: f.status for f in report.findings}["mcp.version"] == "pass"
+
+    def test_a_typer_error_box_does_not_crowd_out_the_error(self):
+        # undata's real reply to `describe --json`, verbatim.
+        stderr = (
+            "Usage: undata [OPTIONS] COMMAND [ARGS]...\n"
+            "Try 'undata --help' for help.\n"
+            "╭─ Error " + "─" * 70 + "╮\n"
+            "│ No such command 'describe'." + " " * 50 + "│\n"
+            "╰" + "─" * 78 + "╯\n"
+        )
+        run = Invocation(tool="undata", argv=["undata"], exit_code=2, stdout="", stderr=stderr)
+        assert "No such command 'describe'." in doctor._cause(run)
+
+    def test_a_reworded_registry_summary_reaches_search_without_refresh(self, workspace, monkeypatch):
+        # bcrp's summary gained "exchange rate"; the cached index kept the old
+        # wording, so the README's `arsenal search "exchange rate"` stayed empty.
+        import dataclasses
+
+        old = _manifest_tool(workspace, "fake")
+        index.load(tools=[old])
+        new = dataclasses.replace(old, summary="exchange rate series", tags=("fx",))
+        monkeypatch.setattr(index, "probe", lambda *a, **k: pytest.fail("should not probe"))
+        document = index.load(tools=[new])
+        assert index.search(document, "exchange rate")
+        assert index.load(tools=[new])["tools"][0]["tags"] == ["fx"]  # and it was saved

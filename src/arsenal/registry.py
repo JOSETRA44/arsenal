@@ -1,4 +1,4 @@
-"""Which research CLIs exist in this workspace, and how to invoke each one.
+"""Which research CLIs the arsenal knows about, and how to invoke each one.
 
 The registry is deliberately data, not code: adding a tool to the arsenal means
 adding one ``Tool`` entry here. Everything else — the aggregated index, the
@@ -57,10 +57,17 @@ def _find_workspace(
 
 WORKSPACE, WORKSPACE_FOUND = _find_workspace()
 
+# Shown when no workspace was found - the normal state right after a plain
+# `pip install` / `uv tool install`. It has to say what still works, what is
+# missing and how to get it, and must not send the user to the guessed path
+# (for an installed package that is somewhere inside site-packages).
 WORKSPACE_HINT = (
-    "No " + SPEC_FILE + " was found above this package or the current directory, so the "
-    "workspace is a guess (" + str(WORKSPACE) + "). Point at it explicitly with "
-    "ARSENAL_WORKSPACE=/path/to/MCPs, or run from inside the workspace."
+    "No workspace found: no " + SPEC_FILE + " above this package or the current directory. "
+    "Tools installed on PATH are still found and audited; a tool that is neither on PATH "
+    "nor checked out shows as missing. To use source checkouts, set "
+    "ARSENAL_WORKSPACE=/path/to/the/folder/holding/them (or run from inside it). "
+    + SPEC_FILE + " only marks that folder: it is not shipped with this package, and the "
+    "doctor's checks are built in (README: 'What the doctor checks')."
 )
 
 
@@ -110,7 +117,16 @@ class Tool:
 
     @property
     def path(self) -> Path:
-        return WORKSPACE / self.project_dir
+        """The checkout, with a symlinked checkout followed to where it really is.
+
+        Toolchains are handed this path, and not every one copes with a link:
+        MSBuild given ``ws/IAdetector-mcp`` -> ``~/src/iadetector-mcp`` mixes the
+        two spellings of the same directory, so it built a binary missing its
+        embedded resources and then failed outright on the next build
+        (CS0006), and the doctor reported a healthy tool as broken.
+        """
+        checkout = WORKSPACE / self.project_dir
+        return checkout.resolve() if self.project_dir and checkout.is_symlink() else checkout
 
     def mcp_candidates(self, prefer: str = "installed") -> list[list[str]]:
         """Argv prefixes that start the MCP server, best first.
@@ -218,6 +234,12 @@ class Tool:
         if missing:
             return f"install `{missing}` (the {self.runtime} toolchain) and make sure it is on PATH"
         if not self.path.is_dir():
+            if not WORKSPACE_FOUND:
+                # WORKSPACE is only a guess here; never tell anyone to clone into it.
+                return (
+                    f"install it so `{self.script}` is on PATH, or clone {self.project_dir} "
+                    "and set ARSENAL_WORKSPACE to the folder that holds it"
+                )
             return (
                 f"clone {self.project_dir} into {WORKSPACE}, or set ARSENAL_WORKSPACE "
                 "to the directory that holds it"
@@ -275,7 +297,10 @@ TOOLS: tuple[Tool, ...] = (
         mcp_source=('uv', 'run', '--directory', '{dir}', '--no-sync', 'bcrp-mcp'),
         project_dir="BCRP-mcp",
         script="bcrp",
-        summary="Peru central bank time series: FX, inflation, GDP, reserves, rates.",
+        # "exchange rate" spelled out: the CLI's own manifest is in Spanish, so
+        # this summary is the only place `arsenal search "exchange rate"` (the
+        # README's example) can find it.
+        summary="Peru central bank time series: exchange rate (FX), inflation, GDP, reserves, rates.",
         tags=("economics", "peru", "time-series", "macro"),
     ),
     Tool(

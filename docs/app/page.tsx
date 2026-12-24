@@ -11,7 +11,7 @@ import { servers, totalCommands } from "@/content/servers.generated";
  * The landing page.
  *
  * Order is an argument, not a layout: what this is (hero) → what you get
- * (servers) → how to get it (install) → why seven separate things behave like
+ * (servers) → how to get it (install) → why eight separate things behave like
  * one (contract). Someone who stops reading after the second section should
  * still have enough to install the one they need.
  */
@@ -25,7 +25,7 @@ export default function Home() {
       <Section
         id="servers"
         eyebrow="The servers"
-        title="Seven sources, one way to ask"
+        title="Eight sources, one way to ask"
         lede={
           `Each one is an independent package you can install on its own. ` +
           `${keyless} of the ${servers.length} need no credentials at all — ` +

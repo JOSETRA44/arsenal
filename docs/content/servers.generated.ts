@@ -845,6 +845,346 @@ export const servers: Server[] = [
     ]
   },
   {
+    "slug": "mef",
+    "name": "MEF",
+    "pkg": "mef-mcp",
+    "ecosystem": "npm",
+    "install": "npx -y mef-mcp",
+    "tagline": "Peru's public budget and investment projects.",
+    "blurb": "Budget execution for every ministry, region and municipality from Consulta Amigable, public investment projects from Invierte.pe, and the MEF open-data portal. Fully public — no key — and it writes the deliverable as Excel, HTML or Markdown.",
+    "accent": "yellow",
+    "asks": [
+      "How much did the Ministry of Health spend, and on what?",
+      "Which regions execute the least investment?",
+      "How is this investment project going?"
+    ],
+    "version": "0.2.0",
+    "auth": "none",
+    "tags": [
+      "economics",
+      "peru",
+      "budget",
+      "public-spending",
+      "investment",
+      "open-data",
+      "reports",
+      "excel"
+    ],
+    "formats": [
+      "table",
+      "json",
+      "jsonl",
+      "csv",
+      "md"
+    ],
+    "api": "Ministerio de Economía y Finanzas del Perú (Consulta Amigable, Datos Abiertos, Invierte.pe SSI)",
+    "baseUrl": "https://www.mef.gob.pe",
+    "exitCodes": {
+      "0": "ok (an empty result set is still success)",
+      "1": "api: the MEF source returned an error or an unexpected response",
+      "2": "usage: bad flag, argument, dimension or column name",
+      "3": "not_found: the resource, CUI or dataset does not exist",
+      "4": "auth: n/a - every MEF source used here is public, no credentials",
+      "5": "rate_limit: the MEF source throttled us (HTTP 429/503)",
+      "6": "network: timeout, DNS or connection failure"
+    },
+    "commandCount": 23,
+    "commands": [
+      {
+        "name": "amigable dimensiones",
+        "summary": "List the dimensions mef_gasto can group and filter by (offline)",
+        "rowFields": [
+          "alias",
+          "codigo",
+          "nombre",
+          "pregunta",
+          "lento",
+          "nota"
+        ],
+        "example": "mef amigable dimensiones",
+        "network": false
+      },
+      {
+        "name": "amigable entidades",
+        "summary": "Find the code of a sector, pliego, unidad ejecutora or municipalidad by name, ready to use as a filter",
+        "rowFields": [
+          "dimension",
+          "codigo",
+          "nombre",
+          "filtro",
+          "pim",
+          "devengado",
+          "avance_pct"
+        ],
+        "example": "mef amigable entidades \"ministerio de salud\"",
+        "network": true
+      },
+      {
+        "name": "amigable gasto",
+        "summary": "Budget execution (PIA, PIM, certificado, compromiso, devengado, girado, avance %) grouped by any dimension",
+        "rowFields": [
+          "codigo",
+          "nombre",
+          "pia",
+          "pim",
+          "certificacion",
+          "compromiso_anual",
+          "compromiso_mensual",
+          "devengado",
+          "girado",
+          "avance_pct"
+        ],
+        "example": "mef amigable gasto --year 2026 --by nivel",
+        "network": true
+      },
+      {
+        "name": "amigable serie",
+        "summary": "Budget execution for the same grouping across several years, with year-on-year variation",
+        "rowFields": [
+          "anio",
+          "codigo",
+          "nombre",
+          "pim",
+          "devengado",
+          "avance_pct",
+          "variacion_pct"
+        ],
+        "example": "mef amigable serie --by nivel --from 2019 --to 2026",
+        "network": true
+      },
+      {
+        "name": "analizar",
+        "summary": "Computed findings for a grouping: totals, ranking, concentration, laggards and idle budget",
+        "rowFields": [
+          "tipo",
+          "titulo",
+          "detalle",
+          "valor"
+        ],
+        "example": "mef analizar --by pliego --where nivel=E",
+        "network": true
+      },
+      {
+        "name": "ayuda",
+        "summary": "Route a question in Spanish to the right mef tools, with the exact arguments to pass",
+        "rowFields": [
+          "caso",
+          "paso",
+          "tool",
+          "argumentos",
+          "por_que"
+        ],
+        "example": "mef ayuda \"¿qué región ejecuta menos inversión?\"",
+        "network": false
+      },
+      {
+        "name": "cache clear",
+        "summary": "Delete every cached response",
+        "rowFields": [
+          "path",
+          "removed"
+        ],
+        "example": "mef cache clear",
+        "network": false
+      },
+      {
+        "name": "cache path",
+        "summary": "Print the cache directory and the local database path",
+        "rowFields": [
+          "cache",
+          "database"
+        ],
+        "example": "mef cache path",
+        "network": false
+      },
+      {
+        "name": "cache stats",
+        "summary": "Show cache location, entry count, expired entries and size",
+        "rowFields": [
+          "path",
+          "entries",
+          "expired",
+          "bytes"
+        ],
+        "example": "mef cache stats -f json",
+        "network": false
+      },
+      {
+        "name": "datos buscar",
+        "summary": "Search MEF's open-data catalog (74 datasets, 6 categories); optionally list each dataset's resources",
+        "rowFields": [
+          "dataset",
+          "titulo",
+          "formatos",
+          "etiquetas",
+          "descripcion"
+        ],
+        "example": "mef datos buscar canon",
+        "network": true
+      },
+      {
+        "name": "datos categorias",
+        "summary": "List the six catalog categories (offline)",
+        "rowFields": [
+          "categoria",
+          "titulo"
+        ],
+        "example": "mef datos categorias",
+        "network": false
+      },
+      {
+        "name": "datos consultar",
+        "summary": "Read rows of an open-data resource with exact-match column filters and full-text search, paginated",
+        "rowFields": [],
+        "example": "mef datos consultar 5f3b3cbe-3955-41cc-8662-1757ebb5cf53 --max 20",
+        "network": true
+      },
+      {
+        "name": "datos dataset",
+        "summary": "Show a dataset's metadata and its downloadable resources (resource_id, format, CSV/ZIP URLs)",
+        "rowFields": [
+          "resource_id",
+          "recurso",
+          "formato",
+          "url",
+          "url_zip",
+          "descripcion"
+        ],
+        "example": "mef datos dataset comparacion-de-presupuesto-ejecucion-gasto",
+        "network": true
+      },
+      {
+        "name": "datos descargar",
+        "summary": "Download a resource file (CSV/ZIP) from fs.datosabiertos.mef.gob.pe to disk, streaming",
+        "rowFields": [
+          "archivo",
+          "bytes",
+          "url"
+        ],
+        "example": "mef datos descargar https://fs.datosabiertos.mef.gob.pe/datastorefiles/comparativo_gastos_2012_2016.zip",
+        "network": true
+      },
+      {
+        "name": "describe",
+        "summary": "Describe every command (or one) for agents: arguments, options, row fields, examples",
+        "rowFields": [],
+        "example": "mef describe --json",
+        "network": false
+      },
+      {
+        "name": "doctor",
+        "summary": "Check that each MEF source answers, with latency (bypasses the cache)",
+        "rowFields": [
+          "source",
+          "ok",
+          "status",
+          "latency_ms",
+          "detail",
+          "url"
+        ],
+        "example": "mef doctor",
+        "network": true
+      },
+      {
+        "name": "invierte buscar",
+        "summary": "Find public investments whose name contains a phrase, returning CUIs",
+        "rowFields": [
+          "cui",
+          "nombre",
+          "estado",
+          "situacion",
+          "marco"
+        ],
+        "example": "mef invierte buscar \"hospital de ayacucho\"",
+        "network": true
+      },
+      {
+        "name": "invierte detalle",
+        "summary": "An investment's spending by executor/year/month/source/classifier, SEACE contracts or InfoObras works",
+        "rowFields": [],
+        "example": "mef invierte detalle 2194487",
+        "network": true
+      },
+      {
+        "name": "invierte ficha",
+        "summary": "Public investment project sheet by CUI: status, cost, viability, executor, accrued spending",
+        "rowFields": [
+          "cui",
+          "snip",
+          "nombre",
+          "estado",
+          "situacion",
+          "tipo",
+          "marco",
+          "nivel",
+          "sector",
+          "entidad",
+          "funcion",
+          "programa",
+          "subprograma",
+          "opmi",
+          "unidad_formuladora",
+          "unidad_ejecutora_inversiones",
+          "modalidad",
+          "monto_viable",
+          "costo_actualizado",
+          "devengado_acumulado",
+          "pim_anio",
+          "devengado_anio",
+          "avance_fisico",
+          "beneficiarios",
+          "fecha_registro",
+          "fecha_viabilidad",
+          "tiene_expediente",
+          "tiene_f12b",
+          "cierre_registrado"
+        ],
+        "example": "mef invierte ficha 2194487",
+        "network": true
+      },
+      {
+        "name": "reporte",
+        "summary": "Write a ready-to-share report file — xlsx workbook, self-contained HTML page or Markdown memo",
+        "rowFields": [
+          "archivo",
+          "formato",
+          "filas",
+          "bytes"
+        ],
+        "example": "mef reporte --by pliego --where nivel=E --format xlsx",
+        "network": true
+      },
+      {
+        "name": "sql",
+        "summary": "Run a read-only SQL query (SQLite dialect) over tables loaded with sync",
+        "rowFields": [],
+        "example": "mef sql \"SELECT name FROM sqlite_master WHERE type='table'\"",
+        "network": false
+      },
+      {
+        "name": "sync",
+        "summary": "Download an open-data resource into the local SQLite database as a table, with provenance",
+        "rowFields": [
+          "table",
+          "rows",
+          "columns",
+          "resource_id",
+          "seconds",
+          "db"
+        ],
+        "example": "mef sync 5f3b3cbe-3955-41cc-8662-1757ebb5cf53 --table gasto_2012_2016 --max-rows 20000",
+        "network": true
+      },
+      {
+        "name": "tablas",
+        "summary": "List local tables with row counts and provenance, or profile one table's columns",
+        "rowFields": [],
+        "example": "mef tablas",
+        "network": false
+      }
+    ]
+  },
+  {
     "slug": "undata",
     "name": "UNdata",
     "pkg": "undata-mcp",

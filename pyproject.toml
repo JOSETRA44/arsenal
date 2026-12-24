@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "research-arsenal"
 version = "0.1.0"
-description = "One entry point across the research MCP CLIs in this workspace: discover, search, run and audit them."
+description = "Discover, search, run, install, test and audit a set of research CLIs and MCP servers from one command line, with output-contract and MCP handshake checks."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -59,7 +59,7 @@ packages = ["src/arsenal"]
 # The sdist carries what is needed to build and test the package - not the
 # docs website (it has its own Node toolchain) or local run artefacts.
 [tool.hatch.build.targets.sdist]
-include = ["/src/arsenal", "/tests", "/scripts", "/README.md", "/LICENSE", "/pyproject.toml", "/uv.lock"]
+include = ["/src/arsenal", "/tests", "/scripts", "/README.md", "/CHANGELOG.md", "/LICENSE", "/pyproject.toml", "/uv.lock"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

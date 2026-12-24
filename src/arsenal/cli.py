@@ -1,4 +1,4 @@
-"""``arsenal`` - one entry point across every research CLI in this workspace.
+"""``arsenal`` - one entry point across a workspace of research CLIs and MCP servers.
 
     arsenal list                    which tools exist, and are they installed
     arsenal search <term>           which command anywhere answers this question
@@ -38,7 +38,7 @@ from .runner import ToolUnavailable, invoke
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arsenal",
-        description="Query, audit and drive every research CLI in this workspace.",
+        description="Query, audit and drive a workspace of research CLIs and MCP servers.",
     )
     parser.add_argument("--version", action="version", version="arsenal " + __version__)
     _add_global_flags(parser, root=True)

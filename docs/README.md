@@ -1,6 +1,6 @@
 # Research Arsenal — landing page
 
-The public site for the seven research MCP servers in this workspace: what they
+The public site for the eight research MCP servers the arsenal drives: what they
 are, what you can ask them, and how to install one.
 
 Next.js 15 (App Router) + React 19 + Tailwind v4, built as a **static export**,
@@ -32,6 +32,19 @@ not exist.** Add a command to a server, run `npm run content`, and it appears.
 Rename one and the old name disappears. The generator refuses to write a partial
 catalogue — if a server fails to describe itself, the build stops and names it.
 
+A full `npm run content` needs every CLI reachable: either a maintainer's
+workspace with all eight checkouts (and their runtimes) as siblings of this
+repo, or all eight installed on PATH. To refresh only some servers from a bare
+clone, put just those CLIs on PATH and name them; every other entry is kept
+exactly as committed:
+
+```bash
+# e.g. mef from its published npm package
+npm install --prefix /some/dir mef-mcp
+PATH="/some/dir/node_modules/.bin:$PATH" ARSENAL_WORKSPACE=/an/empty/dir \
+  node scripts/generate-content.mjs --only mef
+```
+
 Editorial copy that the manifests cannot know — taglines, the "what you can ask
 it" phrasings, which accent a server carries — lives in the `EDITORIAL` map at
 the top of the generator, keyed by slug.
@@ -49,7 +62,7 @@ app/
   layout.tsx              Fonts, metadata, no-flash theme script, nav + footer
   page.tsx                The landing page: hero → servers → install → verify → contract
   globals.css             Design tokens. Light and dark, one place.
-  servers/page.tsx        Index of all seven
+  servers/page.tsx        Index of all eight
   servers/[slug]/page.tsx Per-server detail; statically generated per slug
   install/page.tsx        Standalone install guide
 components/

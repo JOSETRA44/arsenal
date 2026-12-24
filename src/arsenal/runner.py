@@ -13,6 +13,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+from . import registry
 from .process import UnsafeBatchArgument, command
 from .registry import Tool
 
@@ -107,6 +108,8 @@ def _unavailable_message(tool: Tool) -> str:
             f"'{tool.name}' has a checkout at {tool.path}, "
             f"but {missing} is not installed or not on PATH."
         )
+    elif not tool.path.is_dir() and not registry.WORKSPACE_FOUND:
+        reason = f"'{tool.name}' is not installed and no workspace was found."
     elif not tool.path.is_dir():
         reason = f"'{tool.name}' is not installed and there is no checkout at {tool.path}."
     else:
